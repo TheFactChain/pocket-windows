@@ -73,6 +73,14 @@ internal static class LauncherLifecycleRegression
         Bridge.Calls.Clear(); Bridge.Handler = (action, payload) => Task.FromResult(Report());
         var window = new MainWindow(); Call(window, "Display", Report()); return window;
     }
+    static Dictionary<string, object> HostPreparationReport(string code, string operationId)
+    {
+        var report = Report();
+        var preparation = new Dictionary<string, object> { { "code", code } };
+        if (operationId != null) preparation["operation_id"] = operationId;
+        report["host_preparation"] = preparation;
+        return report;
+    }
     static Dictionary<string, object> SetupReport(bool broken = false, bool runtimeFailure = false)
     {
         var report = Report(runtimeFailure ? "failed" : "stopped", runtimeFailure ? "running" : "stopped", runtimeFailure);
@@ -110,6 +118,94 @@ internal static class LauncherLifecycleRegression
             Set(brokenWindow, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.1", V2 = true }); Call(brokenWindow, "ShowUpdateOffer");
             Assert(!(bool)Field(brokenWindow, "outcomeUnknown") && ((Button)Field(brokenWindow, "InstallUpdateButton")).IsEnabled, "Broken Python during initial diagnosis does not block independent update bootstrap");
             var window = Window();
+            var hostRestart = Report(); hostRestart["ok"] = false;
+            var hostCard = new Dictionary<string, object> { { "passed", false }, { "title", "Нужна перезагрузка ПК" },
+                { "detail", "Компонент ожидает перезагрузки." }, { "action", "retry" }, { "action_label", "Проверить состояние" } };
+            hostRestart["checks"] = new Dictionary<string, object> { { "whpx", hostCard } };
+            hostRestart["blockers"] = new object[] { hostCard };
+            Bridge.Handler = (action, payload) => Task.FromResult(action == "prepare-host"
+                ? new Dictionary<string, object> { { "ok", true }, { "code", "restart_required" }, { "restart_required", true }, { "message", "Перезагрузи ПК." } }
+                : hostRestart);
+            var hostPreparation = (Task<bool>)Call(window, "RunAction", "prepare-host", false, null); Pump(() => hostPreparation.IsCompleted);
+            Call(window, "OnDismissToast", null, new RoutedEventArgs());
+            Assert(!(bool)Field(window, "ready") && ((StackPanel)Field(window, "CheckCards")).Children.Count > 0,
+                "restart requirement remains a visible blocking card after refresh and toast dismissal");
+            Assert(!Bridge.Calls.Contains("start") && !Bridge.Calls.Contains("verify-host"), "restart never launches Windows or engine probe");
+            var hostReload = Window(); Call(hostReload, "Display", hostRestart);
+            Assert(!(bool)Field(hostReload, "ready") && ((StackPanel)Field(hostReload, "CheckCards")).Children.Count > 0,
+                "persisted diagnosis blocks a later launcher instance");
+            Bridge.Calls.Clear();
+            Bridge.Handler = (action, payload) => Task.FromResult(Report());
+            Call(window, "RunSuggested", "verify_host", null, new RoutedEventArgs());
+            Pump(() => !(bool)Field(window, "busy"));
+            Assert(Bridge.Calls.SequenceEqual(new[] { "verify-host", "diagnose" }) && (bool)Field(window, "ready"),
+                "suggested engine retry runs verification and refreshes later readiness");
+            foreach (string cause in new[] { "Операция Windows ещё выполняется", "Не найдены исходные файлы Windows", "QEMU не прошёл проверку ускорения" })
+            {
+                hostCard["detail"] = cause; hostCard["action"] = "verify_host";
+                Bridge.Handler = (action, payload) => Task.FromResult(action == "verify-host" ? Bridge.Failure(cause) : hostRestart);
+                Call(window, "RunSuggested", "verify_host", null, new RoutedEventArgs());
+                Pump(() => !(bool)Field(window, "busy"));
+                Call(window, "OnDismissToast", null, new RoutedEventArgs());
+                Assert(!(bool)Field(window, "ready") && ((string)Field(window, "reportText")).Contains(cause)
+                    && ((StackPanel)Field(window, "CheckCards")).Children.Count > 0,
+                    "pending and precise engine/preparation failures remain in diagnostics after refresh and toast dismissal");
+            }
+            window = Window();
+            const string hostOperationId = "11111111111111111111111111111111";
+            foreach (string terminal in new[] { "source_missing", "restart_required", "ready", "engine_probe_failed" })
+            {
+                var hostUnknownWindow = Window();
+                Call(hostUnknownWindow, "Display", HostPreparationReport("ready", "22222222222222222222222222222222"));
+                Bridge.Handler = (action, payload) => Task.FromResult(action == "prepare-host"
+                    ? Bridge.Unknown("Подготовка продолжается", "outcome_unknown") : HostPreparationReport("outcome_unknown", hostOperationId));
+                var unknownPreparation = (Task<bool>)Call(hostUnknownWindow, "RunAction", "prepare-host", false, null); Pump(() => unknownPreparation.IsCompleted);
+                Assert((bool)Field(hostUnknownWindow, "outcomeUnknown"), "a helper without a pending process still blocks while preparation is unknown");
+                Call(hostUnknownWindow, "Display", HostPreparationReport("ready", hostOperationId));
+                Assert((bool)Field(hostUnknownWindow, "outcomeUnknown"), "a cached UI redraw cannot confirm the preparation outcome");
+                foreach (var snapshot in new[] { HostPreparationReport("source_missing", "33333333333333333333333333333333"),
+                    HostPreparationReport("invalid_result", hostOperationId), HostPreparationReport("check_required", hostOperationId), HostPreparationReport("outcome_unknown", hostOperationId) })
+                {
+                    Bridge.Handler = (action, payload) => Task.FromResult(snapshot);
+                    var diagnosis = (Task<bool>)Call(hostUnknownWindow, "RunAction", "diagnose", false, null); Pump(() => diagnosis.IsCompleted);
+                    int beforeRetry = Bridge.Calls.Count;
+                    var blockedRetry = (Task<bool>)Call(hostUnknownWindow, "RunAction", "verify-host", false, null); Pump(() => blockedRetry.IsCompleted);
+                    Assert((bool)Field(hostUnknownWindow, "outcomeUnknown") && Bridge.Calls.Count == beforeRetry,
+                        "wrong operation or unconfirmed snapshot never unlocks engine verification");
+                }
+                Bridge.Handler = (action, payload) => Task.FromResult(HostPreparationReport(terminal, terminal == "engine_probe_failed" ? null : hostOperationId));
+                var terminalDiagnosis = (Task<bool>)Call(hostUnknownWindow, "RunAction", "diagnose", false, null); Pump(() => terminalDiagnosis.IsCompleted);
+                int beforeAction = Bridge.Calls.Count;
+                var allowedRetry = (Task<bool>)Call(hostUnknownWindow, "RunAction", "verify-host", false, null); Pump(() => allowedRetry.IsCompleted);
+                Assert(!(bool)Field(hostUnknownWindow, "outcomeUnknown") && Bridge.Calls.Skip(beforeAction).SequenceEqual(new[] { "verify-host", "diagnose" }),
+                    "same preparation terminal state releases the operation gate: " + terminal);
+            }
+            foreach (bool pendingPreparation in new[] { false, true })
+            {
+                var guardedWindow = Window();
+                var processCompletion = new TaskCompletionSource<Dictionary<string, object>>();
+                Bridge.Handler = (action, payload) => {
+                    if (action == "diagnose") return Task.FromResult(HostPreparationReport("ready", hostOperationId));
+                    var guardedUnknown = Bridge.Unknown("Исход неизвестен", "outcome_unknown");
+                    if (pendingPreparation) guardedUnknown["pending_test"] = processCompletion.Task;
+                    return Task.FromResult(guardedUnknown);
+                };
+                var guardedAction = (Task<bool>)Call(guardedWindow, "RunAction", pendingPreparation ? "prepare-host" : "start", false, null); Pump(() => guardedAction.IsCompleted);
+                int beforeRetry = Bridge.Calls.Count;
+                var guardedRetry = (Task<bool>)Call(guardedWindow, "RunAction", "verify-host", false, null); Pump(() => guardedRetry.IsCompleted);
+                Assert((bool)Field(guardedWindow, "outcomeUnknown") && Bridge.Calls.Count == beforeRetry,
+                    "host readiness cannot release an unknown start or a still-running preparation process");
+                processCompletion.SetResult(Report());
+            }
+            var firstTerminalWindow = Window();
+            Bridge.Handler = (action, payload) => Task.FromResult(action == "prepare-host"
+                ? Bridge.Unknown("Подготовка продолжается", "outcome_unknown") : HostPreparationReport("source_missing", hostOperationId));
+            var firstTerminal = (Task<bool>)Call(firstTerminalWindow, "RunAction", "prepare-host", false, null); Pump(() => firstTerminal.IsCompleted);
+            int beforeFirstRetry = Bridge.Calls.Count;
+            var firstRetry = (Task<bool>)Call(firstTerminalWindow, "RunAction", "verify-host", false, null); Pump(() => firstRetry.IsCompleted);
+            Assert(!(bool)Field(firstTerminalWindow, "outcomeUnknown") && Bridge.Calls.Skip(beforeFirstRetry).SequenceEqual(new[] { "verify-host", "diagnose" }),
+                "the first fresh terminal preparation can release a gate before an unknown ID was observed");
+            window = Window();
             var allFiles = Report();
             allFiles["file_settings"] = new Dictionary<string, object> { { "mode", "all" }, { "folders", new string[0] } };
             Call(window, "LoadSettings", allFiles);

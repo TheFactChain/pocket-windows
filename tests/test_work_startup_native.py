@@ -20,6 +20,14 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 @unittest.skipUnless(os.name == 'nt', 'requires bundled Windows QEMU')
 class WorkStartupNative(unittest.TestCase):
+    def test_launcher_whpx_readiness_probe_does_not_boot_guest(self):
+        import portable_app
+        if not portable_app.host_facts()['whpx']:
+            self.skipTest('WHPX is not available on this host; no component is enabled by this test')
+        result = portable_app._qemu_init_probe(ROOT)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['code'], 'ready')
+
     def exercise(self, nic, extra=(), engine=None, checks=(), machine='pc', accelerator='tcg', audio_driver=None):
         environment = os.environ.copy()
         if audio_driver is not None:

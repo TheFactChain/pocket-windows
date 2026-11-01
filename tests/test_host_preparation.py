@@ -32,6 +32,10 @@ if($parseErrors.Count){throw 'PowerShell 5.1 parse failure'}
 . 'SCRIPT'
 function Get-HostPreparationFacts { @{supported=$true;whpx=$false} }
 function Get-HostPreparationBootId { '11111111111111111111111111111111' }
+function Get-HostPreparationFeature { @{state='Disabled';error_code=$null} }
+function Get-HostPreparationBootSetting { 'Auto' }
+function Enter-HostPreparationMachineLock { [IO.MemoryStream]::new() }
+function Test-HostPreparationServicingBusy { $false }
 function Test-HostPreparationAdministrator { $true }
 function Wait-HostPreparationProcess { param($Process) $true }
 function Start-ElevatedHostPreparation {
@@ -108,6 +112,117 @@ function Start-ElevatedHostPreparation {
         data = self.run_fixture('function Invoke-HostPreparationDism { 0 }')
         self.assertEqual(data['result']['code'], 'feature_unavailable')
         self.assertFalse(data['result']['ok'])
+
+    def test_enabled_component_is_not_installed_again_when_hypervisor_is_unavailable(self):
+        data = self.run_fixture("""
+function Get-HostPreparationFeature { @{state='Enabled';error_code=$null} }
+function Invoke-HostPreparationDism { throw 'must not enable an enabled feature' }
+""")
+        self.assertEqual(data['result']['code'], 'hypervisor_unavailable')
+        self.assertFalse(data['result']['ok'])
+        self.assertEqual(data['result']['diagnostics']['feature_state'], 'Enabled')
+
+    def test_pending_feature_waits_for_restart_without_another_install(self):
+        data = self.run_fixture("""
+function Get-HostPreparationFeature { @{state='EnablePending';error_code=$null} }
+function Invoke-HostPreparationDism { throw 'must not repeat pending installation' }
+""")
+        self.assertEqual(data['result']['code'], 'restart_required')
+        self.assertTrue(data['result']['restart_required'])
+
+    def test_boot_disabled_is_distinct_from_missing_component_and_bios(self):
+        data = self.run_fixture("""
+function Get-HostPreparationBootSetting { 'Off' }
+function Invoke-HostPreparationDism { throw 'must not change boot configuration' }
+""")
+        self.assertEqual(data['result']['code'], 'hypervisor_disabled')
+        self.assertEqual(data['result']['diagnostics']['hypervisor_launch'], 'Off')
+
+    def test_firmware_flag_does_not_prevent_installing_the_missing_whp_api(self):
+        data = self.run_fixture("""
+function Get-HostPreparationFacts { @{supported=$true;whpx=$false;firmware_enabled=$false} }
+function Invoke-HostPreparationDism { 3010 }
+""")
+        self.assertEqual(data['result']['code'], 'restart_required')
+
+    def test_enabled_feature_and_unavailable_firmware_have_their_own_result(self):
+        data = self.run_fixture("""
+function Get-HostPreparationFacts { @{supported=$true;whpx=$false;firmware_enabled=$false} }
+function Get-HostPreparationFeature { @{state='Enabled';error_code=$null} }
+function Invoke-HostPreparationDism { throw 'must not install again' }
+""")
+        self.assertEqual(data['result']['code'], 'virtualization_unavailable')
+        self.assertFalse(data['result']['diagnostics']['firmware_enabled'])
+
+    def test_failed_feature_query_is_not_treated_as_a_missing_component(self):
+        data = self.run_fixture("""
+function Get-HostPreparationFeature { @{state='Unknown';error_code='80070005'} }
+function Invoke-HostPreparationDism { throw 'must not enable after failed query' }
+""")
+        self.assertEqual(data['result']['code'], 'access_denied')
+        self.assertEqual(data['result']['diagnostics']['error_code'], '80070005')
+
+    def test_missing_administrator_rights_are_not_reported_as_a_path_error(self):
+        data = self.run_fixture("""
+function Test-HostPreparationAdministrator { $false }
+function Invoke-HostPreparationDism { throw 'must not service without administrator rights' }
+""")
+        self.assertEqual(data['result']['code'], 'access_denied')
+
+    def test_pinned_directory_cannot_be_renamed_during_privileged_operation(self):
+        self.run_fixture("""
+Initialize-HostPreparationNative
+$directory=Join-Path 'GUARDROOT' 'guarded-operation'
+$null=[IO.Directory]::CreateDirectory($directory)
+$handle=[PortableHostPreparationNative]::PinDirectory($directory)
+try {
+    $outcome='renamed'
+    try { [IO.Directory]::Move($directory,($directory+'-moved')) }
+    catch [IO.IOException] { $outcome='blocked' }
+    [IO.File]::WriteAllText((Join-Path 'GUARDROOT' 'guard-result.txt'),$outcome)
+} finally { $handle.Dispose() }
+function Get-HostPreparationFacts { @{supported=$true;whpx=$true} }
+""".replace('GUARDROOT', str(self.root).replace("'", "''")))
+        self.assertEqual((self.root / 'guard-result.txt').read_text(), 'blocked')
+
+    def test_absent_or_transitioning_features_are_not_blindly_enabled(self):
+        for state, code in [('Absent', 'feature_missing'), ('DisablePending', 'feature_pending'),
+                            ('PartiallyInstalled', 'feature_pending')]:
+            with self.subTest(state=state):
+                data = self.run_fixture("""
+function Get-HostPreparationFeature { @{state='STATE';error_code=$null} }
+function Invoke-HostPreparationDism { throw 'must not enable this state' }
+""".replace('STATE', state))
+                self.assertEqual(data['result']['code'], code)
+
+    def test_servicing_errors_keep_the_actual_error_and_stage(self):
+        for value, code, error in [(-2146498529, 'source_missing', '800F081F'),
+                                    (-2146498298, 'download_failed', '800F0906'),
+                                    (5, 'access_denied', '00000005')]:
+            with self.subTest(value=value):
+                data = self.run_fixture('function Invoke-HostPreparationDism { ' + str(value) + ' }')
+                self.assertEqual(data['result']['code'], code)
+                self.assertEqual(data['result']['diagnostics']['error_code'], error)
+                self.assertEqual(data['result']['diagnostics']['stage'], 'enable')
+
+    def test_another_copy_or_orphaned_dism_prevents_another_install(self):
+        for fixture in ('function Enter-HostPreparationMachineLock { $null }',
+                        'function Test-HostPreparationServicingBusy { $true }'):
+            with self.subTest(fixture=fixture):
+                data = self.run_fixture(fixture + "\nfunction Invoke-HostPreparationDism { throw 'duplicate servicing' }")
+                self.assertEqual(data['result']['code'], 'servicing_busy')
+
+    def test_dism_helper_keeps_waiting_while_servicing_is_active(self):
+        data = self.run_fixture("""
+function Start-Process {
+    param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+    $process=[pscustomobject]@{ExitCode=3010}
+    $process|Add-Member ScriptMethod WaitForExit {param($milliseconds) if($null -ne $milliseconds){throw 'must not abandon servicing after a UI timeout'} }
+    $process|Add-Member ScriptMethod Dispose {}
+    return $process
+}
+""")
+        self.assertEqual(data['result']['code'], 'restart_required')
 
     def test_dism_uses_only_system_tool_expected_feature_and_no_restart(self):
         data = self.run_fixture("""

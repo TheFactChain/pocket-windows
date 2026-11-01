@@ -10,6 +10,19 @@ ROOT = Path(__file__).resolve().parents[1]
 class LauncherSharedSourcesTests(unittest.TestCase):
     """Native checks of the C# files that the WPF launcher compiles from ui/."""
 
+    def test_host_preparation_bridge(self):
+        compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with tempfile.TemporaryDirectory(prefix='launcher-host-') as temporary:
+            executable = Path(temporary) / 'LauncherSharedSourceRegression.exe'
+            build = subprocess.run([str(compiler), '/nologo', '/target:exe', '/platform:x64',
+                                    '/reference:System.Web.Extensions.dll', '/out:' + str(executable),
+                                    str(ROOT / 'launcher-wpf/Bridge.cs'), str(ROOT / 'tests/LauncherSharedSourceRegression.cs')],
+                                   capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(build.returncode, 0, (build.stdout + build.stderr).decode(errors='replace'))
+            result = subprocess.run([str(executable), temporary], capture_output=True, timeout=45,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
+
     def test_release_info_and_portable_entry(self):
         compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         for name in ('ReleaseInfoRegression', 'PortableEntryRegression'):

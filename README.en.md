@@ -184,6 +184,8 @@ The memory requirement is recalculated when you change the allocated memory. Dis
 
 The ready-to-run bundle only needs extraction. It already includes prepared Windows and a hidden network gateway. Your PC must have the virtualization components listed above available.
 
+Launcher checks this PC when opened. If preparation is needed, click «Проверить и подготовить» (Check and prepare) and approve the administrator prompt: the app checks the state and enables the required Windows component. If a restart is required, save your work and restart the PC; Launcher resumes checking the next time you open it without reinstalling the component. It never restarts Windows automatically. Firmware restrictions, Windows policies and QEMU errors are reported separately; use «Сообщить о проблеме» (Report a problem) to include the details.
+
 ### Can I move the folder to another PC?
 
 Yes, after shutting Windows down normally. The archive and Windows disk are not encrypted. Profile passwords are protected with Windows DPAPI for the current user of the main system, so you need to enter them again on another PC or under another user account.
@@ -209,7 +211,7 @@ Open an issue in [GitHub Issues](https://github.com/TheFactChain/pocket-windows/
 | Situation | What to check |
 | --- | --- |
 | `Launcher.exe` or components are missing | Make sure you downloaded the full bundle and extracted the entire ZIP into a writable folder. |
-| Virtualization is not ready | Open «Проверка» (Checks). Enable virtualization in BIOS/UEFI and use the suggested PC preparation; a restart may be needed. |
+| Virtualization is not ready | Follow the action on the home screen or in «Проверка» (Checks). Launcher distinguishes Windows preparation, a pending restart and unavailable hardware virtualization; a QEMU error does not trigger another component installation. |
 | Not enough memory or disk space | Close other applications or lower guest memory in «Характеристики» (Specifications). Check the requirements above; allow for disk growth and update space. |
 | No internet inside Windows | Test your existing connection in the panel. Direct internet stays blocked when it fails. After changing the profile, shut down guest Windows and start it again. |
 | A PC folder is missing | Select a dedicated test folder in the sharing settings and restart guest Windows. Changes in the shared folder affect the originals. |

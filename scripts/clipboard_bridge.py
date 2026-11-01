@@ -608,6 +608,10 @@ class Bridge:
                 chunk = connection.recv(65536)
             except socket.timeout:
                 continue
+            except ValueError:
+                if self.stopping.is_set():
+                    return
+                raise
             if not chunk:
                 return
             buffer += chunk

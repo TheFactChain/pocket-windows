@@ -92,12 +92,7 @@ internal static class Bridge
             ProcessStartInfo prepare = new ProcessStartInfo(powershell, String.Join(" ", new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Root", root }.Select(Quote)));
             prepare.WorkingDirectory = root;
             Dictionary<string,object> reply = await RunProcessAsync(prepare, TimeoutMilliseconds(action)).ConfigureAwait(false);
-            string code = reply.ContainsKey("code") ? Convert.ToString(reply["code"]) : "error";
-            if (code == "outcome_unknown") { reply["outcome_unknown"] = true; reply["message"] = "Исход подготовки ПК неизвестен. Изменение компонентов может продолжаться. Не повторяй действие до проверки состояния."; }
-            else if (code == "restart_required") { reply["restart_required"] = true; reply["message"] = "Для завершения подготовки перезагрузи ПК самостоятельно."; }
-            else if (code == "uac_cancelled") reply["message"] = "Запрос администратора отменён. Подготовка ПК не выполнена.";
-            else if (code == "ready") reply["message"] = "Этот ПК готов к аппаратному ускорению виртуальных машин.";
-            return reply;
+            return await CompleteHostPreparationAsync(root, reply).ConfigureAwait(false);
         }
         string python = Path.Combine(root, PythonDir, "python.exe");
         string backend = Path.Combine(root, "scripts", "portable_app.py");
@@ -107,6 +102,59 @@ internal static class Bridge
         ProcessStartInfo info = new ProcessStartInfo(python, String.Join(" ", args.Select(Quote)));
         info.WorkingDirectory = root;
         return await ExecuteProcessAsync(info, TimeoutMilliseconds(action), payload).ConfigureAwait(false);
+    }
+
+    internal static async Task<Dictionary<string, object>> CompleteHostPreparationAsync(string root, Dictionary<string, object> reply)
+    {
+        var pending = PendingOperation(reply);
+        string code = reply.ContainsKey("code") ? Convert.ToString(reply["code"]) : "error";
+        var messages = new Dictionary<string, string> {
+            { "ready", "Компоненты Windows готовы. Проверяем QEMU." },
+            { "restart_required", "Для завершения подготовки сохрани работу и перезагрузи ПК самостоятельно." },
+            { "uac_cancelled", "Запрос администратора отменён. Подготовка ПК не выполнена." },
+            { "outcome_unknown", "Исход подготовки ПК неизвестен. Изменение компонентов может продолжаться. Дождись завершения и проверь состояние." },
+            { "unsupported_host", "Эта система не поддерживается. Нужна Windows 11 x64 на процессоре x64." },
+            { "unsafe_path", "Нельзя безопасно прочитать файлы подготовки. Распакуй полный комплект в обычную локальную папку." },
+            { "dism_failed", "Windows не включила компонент. Обслуживание завершилось ошибкой; проверь код ошибки в отчёте." },
+            { "feature_unavailable", "Подготовка не подтвердила доступность гипервизора. Повтори проверку состояния Windows." },
+            { "invalid_result", "Результат подготовки повреждён или не подтверждён. Повтори проверку состояния." },
+            { "error", "Подготовка ПК не завершилась. Проверь состояние и приложи отчёт, если ошибка останется." },
+            { "feature_query_failed", "Windows не вернула состояние платформы гипервизора. Повтори проверку." },
+            { "feature_missing", "Платформа гипервизора отсутствует в этой системе. Проверь редакцию и целостность Windows." },
+            { "source_missing", "Windows не нашла исходные файлы компонента. Восстанови хранилище компонентов Windows." },
+            { "download_failed", "Windows не загрузила компонент. Проверь интернет и доступность Центра обновления Windows." },
+            { "access_denied", "Windows отказала в доступе. Проверь права администратора и политики Windows." },
+            { "hypervisor_disabled", "Запуск гипервизора отключён в настройках загрузки Windows. Открой инструкцию по подготовке ПК." },
+            { "virtualization_unavailable", "Аппаратная виртуализация недоступна. Проверь поддержку и настройки виртуализации по инструкции." },
+            { "hypervisor_unavailable", "Компонент включён, но Windows не предоставила гипервизор. Проверь ограничения системы по инструкции." },
+            { "servicing_busy", "Обслуживание Windows занято. Дождись завершения обновлений и повтори проверку." },
+            { "feature_pending", "Windows ещё завершает изменение компонента. Повтори проверку состояния; повторная подготовка не нужна." }
+        };
+        if (messages.ContainsKey(code)) reply["message"] = messages[code];
+        else if (!new[] { "timeout", "invalid_response", "process_failed", "transport_error", "process_start_failed" }.Contains(code))
+            reply["message"] = "Подготовка ПК не подтверждена. Проверь состояние и код результата в отчёте.";
+        if (code == "outcome_unknown") reply["outcome_unknown"] = true;
+        if (code == "restart_required") reply["restart_required"] = true;
+        if (pending != null) return new PendingReply(reply, CompletePendingHostPreparationAsync(root, pending));
+        if (code != "ready") return reply;
+        var verified = await RunAsync(root, "verify-host", null).ConfigureAwait(false);
+        verified["preparation_result"] = reply;
+        return verified;
+    }
+
+    static async Task<Dictionary<string, object>> CompletePendingHostPreparationAsync(string root, Task<Dictionary<string, object>> pending)
+    {
+        var result = await CompleteHostPreparationAsync(root, await pending.ConfigureAwait(false)).ConfigureAwait(false);
+        object preparation = null;
+        while (true)
+        {
+            if (result.ContainsKey("preparation_result")) preparation = result["preparation_result"];
+            var next = PendingOperation(result);
+            if (next == null) break;
+            result = await next.ConfigureAwait(false);
+        }
+        if (preparation != null) result["preparation_result"] = preparation;
+        return result;
     }
 
     // Python can only explain problems once it runs, so a lone EXE, a partial unpack or a locked file is told apart here.

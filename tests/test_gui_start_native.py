@@ -41,6 +41,7 @@ while not (root/'release').exists() and time.monotonic()<end:time.sleep(.05)
             before = {'ok': True, 'network_verified': False, 'network_acceptance_scope': 'unverified',
                       'network_warning': '', 'connection': {}, 'runtime': {}}
             with mock.patch.object(app, 'preflight', return_value=before), \
+                    mock.patch.object(app, 'verify_host', return_value={'ok': True, 'code': 'ready'}), \
                     mock.patch.dict(os.environ, {'PSExecutionPolicyPreference': 'Restricted'}), \
                     concurrent.futures.ThreadPoolExecutor(1) as pool:
                 pending = pool.submit(app.start, root)

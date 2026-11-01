@@ -49,7 +49,7 @@ namespace WindowsClaude.Launcher
         Task<bool> settingsSave, stopTask;
         bool settingsDirty, closePending, closeRequested, startPending, startAttempted;
         int settingsRevision;
-        string pendingStartReceipt, activeOperationAction, workState = "unknown", gatewayState = "unknown", suggestedAction = "retry", reportText = "", displayedChecks;
+        string pendingStartReceipt, activeOperationAction, unknownOperationAction, unknownHostOperationId, workState = "unknown", gatewayState = "unknown", suggestedAction = "retry", reportText = "", displayedChecks;
         bool busy, ready, outcomeUnknown, stopAvailable, testAvailable, runtimeActive, runtimePolling, closing,
             panelHiddenForSession, panelDismissedByUser, settingsLoaded, profilesLoaded, applyingSettings, pulsing;
         readonly List<UIElement> checkActions = new List<UIElement>();
@@ -288,6 +288,7 @@ namespace WindowsClaude.Launcher
                 case "repair-gateway": SetOperation("Восстанавливаем шлюз из комплекта…"); break;
                 case "recover-session": SetOperation("Восстанавливаем прерванный сеанс… Диск Windows и подключения сохраняются."); break;
                 case "prepare-host": SetOperation("Готовим этот ПК… Подтверди запрос UAC."); break;
+                case "verify-host": SetOperation("Проверяем аппаратное ускорение QEMU… Windows не запускается."); break;
                 case "prepare-components": SetOperation("Восстанавливаем Python и QEMU…"); break;
                 case "save-settings": SetOperation("Сохраняем…"); break;
                 case "list-profiles": case "get-profile-view": SetOperation("Загружаем подключения…"); break;
@@ -349,9 +350,28 @@ namespace WindowsClaude.Launcher
         void TrackUnknownOutcome(Dictionary<string, object> result)
         {
             if (activeOperationAction == "diagnose" || activeOperationAction == "get-settings" || activeOperationAction == "list-profiles" || activeOperationAction == "get-profile-view") return;
+            if (!outcomeUnknown) { unknownOperationAction = activeOperationAction; unknownHostOperationId = Text(result, "operation_id", ""); }
             outcomeUnknown = true;
             if (pendingOutcome == null) pendingOutcome = Bridge.PendingOperation(result);
             if (activeOperationAction == "start" && result.ContainsKey("receipt")) pendingStartReceipt = Text(result, "receipt", "");
+        }
+
+        void ResolveHostPreparation(Dictionary<string, object> report)
+        {
+            if (!outcomeUnknown || unknownOperationAction != "prepare-host" || pendingOutcome != null) return;
+            var preparation = Child(report, "host_preparation");
+            string code = Text(preparation, "code", ""), id = Text(preparation, "operation_id", "");
+            if (code == "outcome_unknown")
+            {
+                if (String.IsNullOrEmpty(unknownHostOperationId) && id.Length == 32 && id.All(Uri.IsHexDigit)) unknownHostOperationId = id;
+                return;
+            }
+            if (!new[] { "ready", "restart_required", "uac_cancelled", "unsupported_host", "unsafe_path", "dism_failed", "feature_unavailable",
+                "error", "feature_query_failed", "feature_missing", "source_missing", "download_failed", "access_denied", "hypervisor_disabled",
+                "virtualization_unavailable", "hypervisor_unavailable", "servicing_busy", "feature_pending", "engine_probe_failed", "engine_probe_timeout", "engine_invalid" }.Contains(code)) return;
+            if (!String.IsNullOrEmpty(unknownHostOperationId) && id != unknownHostOperationId
+                && !(id.Length == 0 && (code == "ready" || code == "engine_probe_failed"))) return;
+            outcomeUnknown = false; unknownOperationAction = null; unknownHostOperationId = null;
         }
 
         async Task<bool> RunAction(string action, bool selectDiagnostics, object payload = null)
@@ -367,11 +387,12 @@ namespace WindowsClaude.Launcher
             {
                 completed = await Run(action, payload);
                 if (closing) return false;
+                ResolveHostPreparation(completed);
                 if (action != "diagnose") operationResult = completed;
                 if ((action == "recover-session" || action == "force-stop") && Bridge.Ok(completed) && (pendingOutcome == null || pendingOutcome.IsCompleted)) { outcomeUnknown = false; pendingOutcome = null; pendingStartReceipt = null; }
                 Display(completed);
                 SetOperation(action == "diagnose" && completed.ContainsKey("checks") ? "" : Friendly(completed));
-                if (action == "prepare-components" || action == "prepare-host" || action == "repair-gateway" || action == "recover-session" || action == "force-stop" || action == "stop" || action == "start")
+                if (action == "prepare-components" || action == "prepare-host" || action == "verify-host" || action == "repair-gateway" || action == "recover-session" || action == "force-stop" || action == "stop" || action == "start")
                     await RefreshAfterAsync(completed);
                 if (action == "prepare-host" && Flag(completed, "restart_required")) SetOperation("Подготовка завершена. Перезагрузи ПК самостоятельно, затем нажми «Проверить снова».");
                 else if (action == "diagnose") CheckedAtText.Text = completed.ContainsKey("checks") || completed.ContainsKey("blockers") ? "Проверено в " + DateTime.Now.ToString("HH:mm") : "Проверка не обновилась. Повтори.";
@@ -416,6 +437,7 @@ namespace WindowsClaude.Launcher
             if (closing) return;
             var check = await Run("diagnose", null);
             if (closing) return;
+            ResolveHostPreparation(check);
             Display(check);
             if (!Bridge.Ok(completed))
             {
@@ -714,6 +736,12 @@ namespace WindowsClaude.Launcher
             else if (action == "repair_gateway") OnRepairGateway(sender, e);
             else if (action == "recover_session") { var task = StopSessionAsync(false); }
             else if (action == "windows_features") OnPrepareHost(sender, e);
+            else if (action == "verify_host") { var task = RunAction("verify-host", false); }
+            else if (action == "host_guidance")
+            {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://support.microsoft.com/en-us/windows/experience/enable-virtualization-on-windows") { UseShellExecute = true }); }
+                catch (Exception) { SetOperation("Не удалось открыть инструкцию Microsoft. Открой support.microsoft.com и найди «Включение виртуализации в Windows»."); }
+            }
             else if (action == "prepare") OnPrepare(sender, e);
             else if (action == "report") OnReportProblem(sender, e);
             else OnRefresh(sender, e);
@@ -1444,13 +1472,16 @@ namespace WindowsClaude.Launcher
                     if (IsVisible) { StatusText.Text = "Состояние Windows не подтверждено"; NextStepText.Text = Bridge.Message(report); CheckedAtText.Text = "Состояние не обновилось. Повтори проверку."; }
                     return;
                 }
+                bool wasUnknown = outcomeUnknown;
+                ResolveHostPreparation(report);
                 report = MergeRuntimeStatus(report);
                 var state = Child(report, "runtime");
-                bool changed = runtimePollFailed || readinessReport == null || state == null || pendingStartReceipt != null
+                bool changed = wasUnknown != outcomeUnknown || runtimePollFailed || readinessReport == null || state == null || pendingStartReceipt != null
                     || workState != Text(state, "work", "unknown") || gatewayState != Text(state, "gateway", "unknown")
                     || Bridge.Ok(report) != Bridge.Ok(readinessReport) || Flag(report, "network_verified") != Flag(readinessReport, "network_verified")
                     || DisplayState(report) != DisplayState(readinessReport)
                     || new JavaScriptSerializer().Serialize(Child(report, "host_files")) != new JavaScriptSerializer().Serialize(Child(readinessReport, "host_files"))
+                    || new JavaScriptSerializer().Serialize(Child(report, "host_preparation")) != new JavaScriptSerializer().Serialize(Child(readinessReport, "host_preparation"))
                     || new JavaScriptSerializer().Serialize(Child(report, "clipboard")) != new JavaScriptSerializer().Serialize(Child(readinessReport, "clipboard"))
                     || new JavaScriptSerializer().Serialize(Child(report, "checks")) != new JavaScriptSerializer().Serialize(Child(readinessReport, "checks"))
                     || new JavaScriptSerializer().Serialize(Child(report, "capabilities")) != new JavaScriptSerializer().Serialize(Child(readinessReport, "capabilities"))

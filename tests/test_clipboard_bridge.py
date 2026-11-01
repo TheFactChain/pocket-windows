@@ -66,6 +66,18 @@ class TimedPeer:
 
 
 class ColdHandshakeTests(unittest.TestCase):
+    def test_shutdown_closing_the_socket_during_select_exits_normally(self):
+        connection, peer = socket.socketpair()
+        self.addCleanup(connection.close)
+        self.addCleanup(peer.close)
+        native_select = bridge.select.select
+        def shutdown_while_polling(readers, writers, errors, timeout):
+            self.bridge.stopping.set()
+            connection.close()
+            return native_select(readers, writers, errors, timeout)
+        with mock.patch.object(bridge.select, 'select', side_effect=shutdown_while_polling):
+            self.bridge.serve(connection)
+
     def setUp(self):
         self.clipboard = FakeClipboard()
         self.bridge = bridge.Bridge(0, NONCE, self.clipboard)

@@ -29,6 +29,7 @@ class GuiStartupResultTests(unittest.TestCase):
         before = {'ok': True, 'network_verified': False, 'network_acceptance_scope': 'historical',
                   'network_warning': 'fixture historical acceptance', 'connection': {}, 'runtime': {}}
         with mock.patch.object(app, 'preflight', return_value=before), \
+                mock.patch.object(app, 'verify_host', return_value={'ok': True, 'code': 'ready'}), \
                 mock.patch.object(app.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(app.runtime, 'process_identity', return_value=identity), \
                 mock.patch.object(app, 'time', create=True) as clock:

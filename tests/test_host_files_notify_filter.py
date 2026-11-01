@@ -9,15 +9,16 @@ import tempfile
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
-SERVICE = SOURCE.parent / 'Служебное' / '_temp' / '2026-10-27-fix-audit'
-DLLS = SERVICE / 'smblibrary-p4' / 'build-p4-2'
+DLLS = SOURCE / 'runtime/host-files'
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows native file API')
 class NotifyFilterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.build = Path(tempfile.mkdtemp(prefix='hostfiles-notify-filter-', dir=SERVICE))
+        temporary = tempfile.TemporaryDirectory(prefix='hostfiles-notify-filter-')
+        cls.addClassCleanup(temporary.cleanup)
+        cls.build = Path(temporary.name)
         sources = ('host/files/ConfinedFileStore.cs', 'host/files/ConfinedFileStore.Notify.cs', 'host/files/ConfinedFileStore.Capabilities.cs',
                    'tests/HostFilesNotifyFilterRegression.cs')
         manifest, paths = {}, []

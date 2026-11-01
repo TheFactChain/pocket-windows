@@ -6,6 +6,7 @@ from ctypes import wintypes
 import hashlib
 import json
 import os
+import queue
 import re
 from pathlib import Path
 import shutil
@@ -66,6 +67,7 @@ def gib(mib):
 
 def host_facts():
     facts = {'windows': os.name == 'nt', 'x64': False,
+             'windows_11': False, 'firmware_enabled': None, 'boot_id': None,
              'whpx': False, 'ram_total_mib': 0, 'ram_available_mib': 0,
              'logical_processors': os.cpu_count() or 1, 'admin': False}
     if os.name != 'nt':
@@ -80,6 +82,26 @@ def host_facts():
     memory = MemoryStatus()
     memory.length = ctypes.sizeof(memory)
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    version = sys.getwindowsversion()
+    facts['windows_11'] = version.major == 10 and version.build >= 22000 and version.product_type == 1
+    kernel.IsProcessorFeaturePresent.argtypes = [wintypes.DWORD]
+    kernel.IsProcessorFeaturePresent.restype = wintypes.BOOL
+    facts['firmware_enabled'] = bool(kernel.IsProcessorFeaturePresent(21))
+    class BootInformation(ctypes.Structure):
+        _fields_ = [('identifier', ctypes.c_ubyte * 16), ('firmware', wintypes.DWORD),
+                    ('flags', ctypes.c_ulonglong)]
+    try:
+        native_api = ctypes.WinDLL('ntdll')
+        native_api.NtQuerySystemInformation.argtypes = [ctypes.c_int, wintypes.LPVOID, wintypes.ULONG,
+                                                       ctypes.POINTER(wintypes.ULONG)]
+        native_api.NtQuerySystemInformation.restype = ctypes.c_long
+        boot, written = BootInformation(), wintypes.ULONG()
+        if native_api.NtQuerySystemInformation(90, ctypes.byref(boot), ctypes.sizeof(boot), ctypes.byref(written)) == 0 and written.value >= 16:
+            identifier = uuid.UUID(bytes_le=bytes(boot.identifier))
+            if identifier.int:
+                facts['boot_id'] = identifier.hex
+    except (OSError, AttributeError):
+        pass
     machine, native = wintypes.WORD(), wintypes.WORD()
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
     kernel.IsWow64Process2.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.WORD),
@@ -94,7 +116,7 @@ def host_facts():
                      ram_available_mib=memory.available // 1048576)
     facts['admin'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
     try:
-        whp = ctypes.WinDLL('WinHvPlatform.dll')
+        whp = ctypes.WinDLL('WinHvPlatform.dll', winmode=0x800)
         present, written = wintypes.BOOL(), wintypes.UINT()
         whp.WHvGetCapability.argtypes = [ctypes.c_int, wintypes.LPVOID, wintypes.UINT,
                                         ctypes.POINTER(wintypes.UINT)]
@@ -104,6 +126,289 @@ def host_facts():
     except OSError:
         pass
     return facts
+
+
+HOST_MESSAGES = {
+    'ready': ('Виртуализация готова', 'Платформа гипервизора Windows доступна.', 'retry', 'Проверить снова'),
+    'check_required': ('Нужно проверить настройки Windows', 'Проверь состояние платформы гипервизора Windows. Подготовка запускается только по кнопке.', 'windows_features', 'Проверить и подготовить'),
+    'restart_required': ('Нужна перезагрузка ПК', 'Windows ожидает перезагрузку после подготовки виртуализации. Сохрани работу и перезагрузи ПК один раз.', 'retry', 'Проверить после перезагрузки'),
+    'feature_pending': ('Windows завершает изменение компонента', 'Изменение платформы гипервизора ещё ожидает завершения. Повторная подготовка не запускается.', 'retry', 'Проверить состояние'),
+    'outcome_unknown': ('Подготовка ещё не подтверждена', 'Операция подготовки может ещё выполняться. Дождись её завершения и проверь состояние; новый запрос прав не нужен.', 'retry', 'Проверить состояние'),
+    'uac_cancelled': ('Подготовка отменена', 'Разрешение администратора не получено. Можно явно повторить подготовку.', 'windows_features', 'Повторить подготовку'),
+    'hypervisor_disabled': ('Запуск гипервизора отключён', 'В BCD отключён запуск гипервизора (hypervisorlaunchtype Off). Проверь конфигурацию загрузки с администратором; приложение её не меняет.', 'host_guidance', 'Открыть инструкцию'),
+    'virtualization_unavailable': ('Виртуализация недоступна Windows', 'Windows не подтверждает аппаратную виртуализацию. Проверь настройки UEFI/BIOS или ограничения внешней виртуальной машины; это не доказывает несовместимость процессора.', 'host_guidance', 'Открыть инструкцию'),
+    'hypervisor_unavailable': ('Гипервизор Windows недоступен', 'Компонент включён, но Windows не предоставила гипервизор. Проверь загрузку Windows и ограничения системы.', 'host_guidance', 'Открыть инструкцию'),
+    'unsupported_host': ('Эта система не поддерживается', 'Нужна Windows 11 x64 на процессоре x64.', 'host_guidance', 'Открыть требования'),
+    'feature_missing': ('Компонент отсутствует в Windows', 'Платформа гипервизора Windows отсутствует в этой системе. Проверь редакцию и целостность Windows.', 'host_guidance', 'Открыть инструкцию'),
+    'source_missing': ('Не найдены файлы компонента Windows', 'Windows не нашла исходные файлы платформы гипервизора. Восстанови хранилище компонентов Windows.', 'host_guidance', 'Открыть инструкцию'),
+    'download_failed': ('Windows не загрузила компонент', 'Не удалось загрузить файлы компонента Windows. Проверь интернет и доступность Центра обновления Windows.', 'windows_features', 'Повторить подготовку'),
+    'access_denied': ('Windows отказала в доступе', 'Не удалось изменить компонент: доступ запрещён. Проверь права администратора и политики Windows.', 'windows_features', 'Повторить подготовку'),
+    'servicing_busy': ('Обслуживание Windows занято', 'Windows уже обслуживает компоненты. Дождись завершения обновлений и явно повтори проверку и подготовку.', 'windows_features', 'Проверить и подготовить'),
+    'feature_query_failed': ('Не удалось проверить компонент Windows', 'Windows не вернула состояние платформы гипервизора. Повтори проверку настроек Windows.', 'windows_features', 'Повторить проверку'),
+    'dism_failed': ('Windows не включила компонент', 'Обслуживание Windows завершилось ошибкой. Проверь код ошибки и восстанови компоненты Windows перед повтором.', 'windows_features', 'Повторить подготовку'),
+    'feature_unavailable': ('Гипервизор пока недоступен', 'Предыдущая подготовка не подтвердила доступность гипервизора. Нужна новая проверка состояния Windows.', 'windows_features', 'Проверить и подготовить'),
+    'unsafe_path': ('Недоступны файлы подготовки', 'Нельзя безопасно прочитать файлы подготовки. Распакуй полный комплект в обычную локальную папку.', 'retry', 'Проверить снова'),
+    'invalid_result': ('Результат подготовки не подтверждён', 'Сохранённый результат повреждён или относится к другой операции. Готовность Windows не подтверждена.', 'retry', 'Проверить снова'),
+    'error': ('Подготовка не завершилась', 'При подготовке возникла ошибка. Повтори проверку и приложи отчёт, если ошибка останется.', 'windows_features', 'Повторить проверку'),
+    'engine_probe_failed': ('QEMU не запустил виртуализацию', 'WHPX доступен, но QEMU не прошёл проверку запуска. Это ошибка среды QEMU; повторное включение компонента Windows не требуется.', 'verify_host', 'Проверить QEMU снова'),
+    'engine_probe_timeout': ('QEMU не ответил вовремя', 'WHPX доступен, но проверка QEMU превысила время ожидания. Гостевая Windows не запускалась.', 'verify_host', 'Проверить QEMU снова'),
+    'engine_invalid': ('Повреждены файлы QEMU', 'Проверка QEMU не запускалась: файл движка отсутствует или не совпадает с комплектом.', 'prepare', 'Восстановить файлы'),
+}
+
+
+def _host_result(code, **fields):
+    title, detail, action, label = HOST_MESSAGES[code]
+    return dict(ok=code == 'ready', code=code, title=title, message=title, detail=detail,
+                action=action, action_label=label, restart_required=code == 'restart_required', **fields)
+
+
+def _host_json(path):
+    """Bounded, pinned reads; no state directories are created by observation."""
+    from file_snapshot import locked_read
+    for parent in reversed(path.parents):
+        _plain(parent)
+    if not path.parent.exists():
+        raise FileNotFoundError(str(path))
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('Duplicate host state key')
+            value[key] = item
+        return value
+    with _pinned_directory(path.parent, create=False):
+        _plain(path)
+        with locked_read(path) as stream:
+            _plain(path)
+            data = stream.read(16385)
+            if len(data) > 16384:
+                raise ValueError('Oversized host state')
+            value = json.loads(data.decode('utf-8-sig'), object_pairs_hook=unique)
+    if type(value) is not dict:
+        raise ValueError('Invalid host state')
+    return value
+
+
+def _host_id(value):
+    return type(value) is str and re.fullmatch('[0-9a-f]{32}', value) is not None
+
+
+def _engine_identity(root):
+    path = root / QEMU / 'qemu-system-x86_64.exe'
+    for parent in (root / 'runtime', root / QEMU, path):
+        _plain(parent)
+    info = path.stat()
+    return dict(device=info.st_dev, file_id=info.st_ino, size=info.st_size,
+                modified=info.st_mtime_ns, changed=info.st_ctime_ns)
+
+
+def host_preparation_status(root, host):
+    """Fresh API availability wins; saved state explains failure, never establishes readiness."""
+    if not host['windows'] or not host['x64'] or host.get('windows_11') is False:
+        return _host_result('unsupported_host')
+    if host['whpx']:
+        try:
+            saved = _host_json(root / 'state/host-engine-probe.json')
+            if (set(saved) == {'schema', 'boot_id', 'engine', 'code', 'detail'} and type(saved['schema']) is int
+                    and saved['schema'] == 1 and _host_id(host.get('boot_id'))
+                    and saved['boot_id'] == host['boot_id'] and saved['engine'] == _engine_identity(root)
+                    and saved['code'] in ('engine_probe_failed', 'engine_probe_timeout')
+                    and type(saved['detail']) is str and len(saved['detail']) <= 4096):
+                from bug_report import Redactor
+                return _host_result(saved['code'], probe_detail=Redactor(root).text(saved['detail']))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            pass
+        return _host_result('ready')
+    try:
+        active = _host_json(root / 'state/host-prepare-active.json')
+    except FileNotFoundError:
+        return _host_result('check_required')
+    except OSError as error:
+        return _host_result('outcome_unknown' if getattr(error, 'winerror', None) in (32, 33) else 'invalid_result')
+    except (ValueError, RuntimeError, TypeError):
+        return _host_result('invalid_result')
+    try:
+        if (set(active) not in ({'schema', 'kind', 'operation_id'}, {'schema', 'kind', 'operation_id', 'boot_id'})
+                or type(active['schema']) is not int or active['schema'] != 1 or active['kind'] != 'host-preparation'
+                or not _host_id(active['operation_id']) or (active.get('boot_id') is not None and not _host_id(active['boot_id']))):
+            raise ValueError('Invalid active preparation')
+        boot = host.get('boot_id')
+        if _host_id(boot) and _host_id(active.get('boot_id')) and boot != active['boot_id']:
+            return _host_result('check_required')
+        try:
+            envelope = _host_json(root / 'state' / ('host-prepare-' + active['operation_id']) / 'result.json')
+        except FileNotFoundError:
+            return _host_result('outcome_unknown', operation_id=active['operation_id'])
+        if set(envelope) != {'operation_id', 'result'} or envelope['operation_id'] != active['operation_id']:
+            raise ValueError('Foreign preparation result')
+        value = envelope['result']
+        if (type(value) is not dict or type(value.get('schema')) is not int or value['schema'] not in (1, 2)
+                or set(value) != ({'schema', 'ok', 'code', 'message', 'restart_required'} | ({'diagnostics'} if value['schema'] == 2 else set()))
+                or type(value['ok']) is not bool or type(value['restart_required']) is not bool
+                or type(value['code']) is not str or value['code'] not in HOST_MESSAGES
+                or value['code'] in ('check_required', 'engine_probe_failed', 'engine_probe_timeout', 'engine_invalid')
+                or type(value['message']) is not str or len(value['message']) > 4096):
+            raise ValueError('Invalid preparation result')
+        diagnostics = value.get('diagnostics', {})
+        if value['schema'] == 2:
+            if (type(diagnostics) is not dict or set(diagnostics) != {'feature_state', 'hypervisor_launch', 'firmware_enabled', 'whpx', 'boot_id', 'error_code', 'stage'}
+                    or diagnostics['feature_state'] not in ('Enabled', 'Disabled', 'EnablePending', 'DisablePending', 'DisabledWithPayloadRemoved', 'PartiallyInstalled', 'Unknown', 'Absent')
+                    or diagnostics['hypervisor_launch'] not in ('Auto', 'Off', 'Unknown')
+                    or (diagnostics['firmware_enabled'] is not None and type(diagnostics['firmware_enabled']) is not bool)
+                    or type(diagnostics['whpx']) is not bool
+                    or (diagnostics['boot_id'] is not None and not _host_id(diagnostics['boot_id']))
+                    or (diagnostics['error_code'] is not None and (type(diagnostics['error_code']) is not str or not re.fullmatch('[0-9a-fA-F]{8}', diagnostics['error_code'])))
+                    or diagnostics['stage'] not in ('check', 'enable', 'complete')):
+                raise ValueError('Invalid preparation diagnostics')
+            if diagnostics['boot_id'] and active.get('boot_id') and diagnostics['boot_id'] != active['boot_id']:
+                raise ValueError('Foreign preparation boot')
+        code = value['code']
+        if code == 'ready':
+            code = 'hypervisor_unavailable'
+        if code == 'restart_required' and not (_host_id(boot) and boot == active.get('boot_id')):
+            code = 'feature_pending'
+        result = _host_result(code, diagnostics=diagnostics, operation_id=active['operation_id'])
+        if diagnostics.get('error_code'):
+            result['detail'] += ' Код Windows: ' + diagnostics['error_code'] + '.'
+        return result
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return _host_result('invalid_result')
+
+
+def _qemu_init_probe(root):
+    command = [str(root / QEMU / 'qemu-system-x86_64.exe'), '-machine', 'q35', '-accel', 'whpx',
+               '-cpu', 'Westmere', '-smp', '1', '-m', '128', '-L', str(root / QEMU / 'share'), '-S', '-nodefaults', '-no-user-config',
+               '-display', 'none', '-nic', 'none', '-serial', 'none', '-parallel', 'none', '-monitor', 'none', '-qmp', 'stdio']
+    process = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+    errors = bytearray()
+    inbox = queue.Queue(maxsize=64)
+    overflow = threading.Event()
+
+    def read_output():
+        try:
+            while line := process.stdout.readline(16385):
+                try:
+                    inbox.put_nowait(line)
+                except queue.Full:
+                    overflow.set()
+        finally:
+            try:
+                inbox.put_nowait(None)
+            except queue.Full:
+                overflow.set()
+            process.stdout.close()
+
+    def read_errors():
+        try:
+            while chunk := process.stderr.read(4096):
+                errors.extend(chunk[:max(0, 16384 - len(errors))])
+        finally:
+            process.stderr.close()
+
+    readers = [threading.Thread(target=reader, daemon=True) for reader in (read_output, read_errors)]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + 12
+
+    def receive():
+        if overflow.is_set():
+            raise ValueError('QEMU returned too many protocol messages')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, 12)
+        try:
+            line = inbox.get(timeout=remaining)
+        except queue.Empty:
+            raise subprocess.TimeoutExpired(command, 12) from None
+        if line is None:
+            raise ValueError('QEMU closed its protocol before confirming readiness')
+        if len(line) > 16384:
+            raise ValueError('QEMU returned an oversized protocol message')
+        value = json.loads(line.decode('utf-8'))
+        if type(value) is not dict:
+            raise ValueError('QEMU returned an invalid protocol message')
+        return value
+
+    timed_out, ok, stopped = False, False, False
+    failure = ''
+    try:
+        if type(receive().get('QMP')) is not dict:
+            raise ValueError('QEMU did not send its protocol greeting')
+        for execute, identifier in [('qmp_capabilities', 'capabilities'), ('query-status', 'status'), ('quit', 'quit')]:
+            # Negotiation changes the QMP parser; wait for each reply before sending the next command.
+            process.stdin.write((json.dumps(dict(execute=execute, id=identifier)) + '\n').encode())
+            process.stdin.flush()
+            while True:
+                reply = receive()
+                if 'event' in reply:
+                    continue
+                if reply.get('id') != identifier or 'error' in reply or 'return' not in reply:
+                    raise ValueError('QEMU rejected or did not confirm ' + execute)
+                break
+            if execute == 'query-status':
+                status = reply['return']
+                if (type(status) is not dict or status.get('running') is not False
+                        or status.get('status') not in ('prelaunch', 'paused')):
+                    raise ValueError('QEMU did not remain paused during the readiness check')
+        process.stdin.close()
+        ok = process.wait(timeout=max(.01, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        failure = 'QEMU readiness check exceeded its time limit'
+        process.kill()  # Only this child handle, never discovered VM processes.
+        process.wait(timeout=5)
+        stopped = True
+    except (ValueError, TypeError, OSError) as error:
+        failure = str(error)[:1024]
+    finally:
+        if not stopped and process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if not process.stdin.closed:
+            process.stdin.close()
+        for reader in readers:
+            reader.join(timeout=2)
+    from bug_report import Redactor
+    detail = Redactor(root).text((failure + '\n' + errors.decode('utf-8', errors='replace')).strip())[:4096]
+    return dict(ok=ok, code='ready' if ok else 'engine_probe_timeout' if timed_out else 'engine_probe_failed', detail=detail)
+
+
+def verify_host(root, host=None):
+    host = host_facts() if host is None else host
+    if not host['whpx'] or not host['windows'] or not host['x64'] or host.get('windows_11') is False:
+        return host_preparation_status(root, host)
+    from package_integrity import verify_initial
+    integrity = verify_initial(root)
+    if not integrity['ok']:
+        return integrity
+    try:
+        identity = _engine_identity(root)
+        from file_snapshot import locked_read
+        with locked_read(root / QEMU / 'qemu-system-x86_64.exe') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != ENGINE_SHA256:
+                return _host_result('engine_invalid')
+            probe = _qemu_init_probe(root)
+        if identity != _engine_identity(root):
+            return _host_result('engine_invalid')
+    except (OSError, ValueError, RuntimeError) as error:
+        from bug_report import Redactor
+        probe = dict(ok=False, code='engine_probe_failed', detail=Redactor(root).text(str(error))[:4096])
+        try:
+            identity = _engine_identity(root)
+        except (OSError, ValueError, RuntimeError):
+            return _host_result('engine_invalid')
+    result = _host_result(probe['code'], probe_detail=probe.get('detail', '')[:4096])
+    state = root / 'state'
+    try:
+        with _pinned_directory(state):
+            target = state / 'host-engine-probe.json'
+            _plain(target)
+            runtime.atomic_json(target, dict(schema=1, boot_id=host.get('boot_id'), engine=identity,
+                                           code=probe['code'], detail=result['probe_detail']))
+    except (OSError, ValueError, RuntimeError):
+        result['state_save_failed'] = True
+    return result
 
 
 def preflight(root, host=None, *, full=True):
@@ -116,10 +421,10 @@ def preflight(root, host=None, *, full=True):
         checks[name] = {'passed': bool(passed), 'detail': detail, 'title': title,
                         'action': action, 'action_label': label}
 
-    passed_x64 = host['windows'] and host['x64']
-    check('windows_x64', passed_x64, '64 бит' if passed_x64 else 'Pocket Windows запускается только в 64-разрядной Windows.')
-    check('whpx', host['whpx'], 'Включено' if host['whpx'] else
-          'Нужен компонент «Платформа гипервизора Windows». Кнопка «Подготовить ПК» включит его с правами администратора, затем перезагрузи ПК.')
+    passed_x64 = host['windows'] and host['x64'] and host.get('windows_11') is not False
+    check('windows_x64', passed_x64, 'Windows 11 x64' if passed_x64 else 'Pocket Windows запускается только в Windows 11 x64.')
+    preparation = host_preparation_status(root, host)
+    checks['whpx'] = dict(preparation, passed=preparation['ok'])
     try:
         settings = load_settings(root)
         check('settings', True, 'В порядке')
@@ -280,7 +585,7 @@ def preflight(root, host=None, *, full=True):
                 network_verified = False
     force_stop = runtime.force_stop_offer(root, guests) if host['windows'] else None
     ok = all(item['passed'] for item in checks.values())
-    blockers = [{'code': name, 'title': CHECK_INFO[name][1], 'detail': item['detail'],
+    blockers = [{'code': name, 'title': item['title'] if name == 'whpx' else CHECK_INFO[name][1], 'detail': item['detail'],
                  'action': item['action'], 'action_label': item['action_label'],
                  'setup_required': item.get('setup_required', False)}
                 for name, item in checks.items() if not item['passed']]
@@ -292,7 +597,7 @@ def preflight(root, host=None, *, full=True):
             'host_files': states.get('work', {}).get('host_files', {'status': 'off'}) if guests else {'status': 'off'},
             'clipboard': states.get('work', {}).get('clipboard', {'status': 'off'}) if guests else {'status': 'off'},
             'windows_display': display_state, 'host': host, 'checks': checks,
-            'blockers': blockers, 'checked_utc': runtime.utc_now(),
+            'blockers': blockers, 'host_preparation': preparation, 'checked_utc': runtime.utc_now(),
             'already_running': already_running, 'network_verified': network_verified,
             'runtime': runtime_state, 'startup': startup, 'connection': connection,
             'force_stop': force_stop,
@@ -377,7 +682,7 @@ def save_diagnostic_report(root, result):
     if not folder.resolve().is_relative_to(root.resolve()):
         raise ValueError('Diagnostic directory escapes the project root')
     public = {key: result[key] for key in (
-        'ok', 'message', 'checks', 'blockers', 'settings', 'host', 'checked_utc',
+        'ok', 'message', 'checks', 'blockers', 'settings', 'host', 'host_preparation', 'checked_utc',
         'already_running', 'network_verified', 'network_acceptance_scope', 'network_warning', 'package_check')
         if key in result}
     runtime.atomic_json(folder / 'diagnostics-latest.json', public)
@@ -484,8 +789,18 @@ def start(root):
     if not integrity['ok']:
         return integrity
     report = preflight(root)
-    if not report['ok']:
+    probe_failure_only = (report.get('checks', {}).get('whpx', {}).get('code') in
+                          ('engine_probe_failed', 'engine_probe_timeout')
+                          and [item['code'] for item in report.get('blockers', [])] == ['whpx'])
+    if not report['ok'] and not probe_failure_only:
         return report
+    if not report.get('already_running'):
+        verified = verify_host(root)
+        if not verified['ok']:
+            return verified
+        report = preflight(root)
+        if not report['ok']:
+            return report
     logs = root / 'logs'
     logs.mkdir(parents=True, exist_ok=True)
     if not logs.resolve().is_relative_to(root.resolve()):
@@ -837,14 +1152,16 @@ def profile_error(error):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--action', choices=['diagnose', 'status', 'show-desktop', 'get-settings', 'save-settings', 'start', 'recover-session',
+    parser.add_argument('--action', choices=['diagnose', 'status', 'verify-host', 'show-desktop', 'get-settings', 'save-settings', 'start', 'recover-session',
                                             'collect-report',
                                             'stop', 'force-stop', 'test-profile', 'repair-gateway',
                                             *PROFILE_ACTIONS], required=True)
     args = parser.parse_args()
     try:
         root = args.root.resolve(strict=True)
-        if args.action == 'test-profile':
+        if args.action == 'verify-host':
+            result = verify_host(root)
+        elif args.action == 'test-profile':
             result = test_connection(root, read_request())
         elif args.action == 'stop':
             result = stop_runtime(root)
