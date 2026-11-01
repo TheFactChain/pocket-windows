@@ -72,7 +72,7 @@
                 <!-- Home -->
                 <DockPanel x:Name="HomePage">
                     <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                         <!-- Top: the technical rows. Middle: the shop, a calm white card. Bottom: one group with support and updates. -->
                         <Border Grid.Row="0" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Top">
                             <StackPanel>
@@ -110,7 +110,7 @@
                                 </Button>
                             </StackPanel>
                         </Border>
-                        <Border x:Name="ShopGroup" Grid.Row="1" Style="{StaticResource GroupBox}" Margin="0,8,0,0" VerticalAlignment="Top">
+                        <Border x:Name="ShopGroup" Grid.Row="1" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Center">
                             <Button x:Name="ShopCard" Style="{StaticResource Row}" Padding="16,8" Click="OnShopCard" AutomationProperties.Name="Магазин">
                                 <DockPanel>
                                     <Border x:Name="ShopPrice" DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E9F2FD" VerticalAlignment="Center"><TextBlock x:Name="ShopFrom" Text="Выбрать" FontSize="12.5" FontWeight="SemiBold" Foreground="#1C5A9A" /></Border>

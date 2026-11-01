@@ -164,6 +164,14 @@ internal static class LauncherLifecycleRegression
                     "Home rows fit in 744x418 without clipping or overlap, in the requested order: " + name);
                 previousHomeBottom = bounds.Bottom;
             }
+            var checksRow = (FrameworkElement)Field(window, "ChecksRow");
+            var shopGroup = (FrameworkElement)Field(window, "ShopGroup");
+            var bottomGroup = (FrameworkElement)Field(window, "BottomGroup");
+            var checksBounds = checksRow.TransformToAncestor(homePane).TransformBounds(new Rect(checksRow.RenderSize));
+            var shopBounds = shopGroup.TransformToAncestor(homePane).TransformBounds(new Rect(shopGroup.RenderSize));
+            var bottomBounds = bottomGroup.TransformToAncestor(homePane).TransformBounds(new Rect(bottomGroup.RenderSize));
+            double shopGapAbove = shopBounds.Top - checksBounds.Bottom, shopGapBelow = bottomBounds.Top - shopBounds.Bottom;
+            Assert(Math.Abs(shopGapAbove - shopGapBelow) <= 1, "The shop is centered between the groups: gaps " + shopGapAbove + " and " + shopGapBelow);
             window.Hide();
             window = Window();
             Call(window, "LoadProfileView", new Dictionary<string, object> {
