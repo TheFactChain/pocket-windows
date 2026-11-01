@@ -277,12 +277,14 @@ internal static class LauncherLifecycleRegression
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
             var shopWindow = Window();
             Assert(((StackPanel)Field(shopWindow, "ShopList")).Children.OfType<Button>().Count() == 4, "The shop page lists the four built-in offers");
-            Assert(!((TextBlock)Field(shopWindow, "ShopFrom")).Text.Contains("₽"), "The home card names no price: it invites to the shop instead");
+            var shopCard = (Button)Field(shopWindow, "ShopCard");
+            Assert(!((DockPanel)shopCard.Content).Children.Cast<UIElement>().Any(child => DockPanel.GetDock(child) == Dock.Right), "The shop row has no extra badge on the right");
             Assert(((Button)Field(shopWindow, "UpdateRow")).Parent == ((Button)Field(shopWindow, "SupportRow")).Parent, "Support and updates share one bottom group");
             Assert(((Button)Field(shopWindow, "SupportRow")).IsVisible || ((Button)Field(shopWindow, "SupportRow")).Visibility == Visibility.Visible, "The home page has the technical support row next to the shop card");
             Assert(((TextBlock)Field(shopWindow, "ShopCaption")).Text == "ChatGPT, Claude и Proxy, оплата в Telegram", "The shop card names the services without prices");
             Assert(typeof(MainWindow).GetField("ProxyRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null && typeof(MainWindow).GetField("ClaudeRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null, "Proxy and Claude Pro rows left the home page");
-            Call(shopWindow, "Navigate", AppPage.Shop);
+            Set(shopWindow, "shopFetched", DateTime.UtcNow);
+            shopCard.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert((AppPage)Field(shopWindow, "currentPage") == AppPage.Shop && ((UIElement)Field(shopWindow, "ShopPane")).Visibility == Visibility.Visible, "The shop opens as a page like the settings");
             Assert(typeof(MainWindow).GetField("ReportSteps", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null, "The report has no separate steps field");
             BugReport.ClearDraft(Bridge.Root);
@@ -559,6 +561,10 @@ internal static class LauncherLifecycleRegression
             Pump(() => !(bool)Field(window, "closePending"));
             Assert((bool)Field(window, "closing"), "unreadable runtime in full preflight does not trap an unopened panel");
             window = Window(); var setup = SetupReport(); Call(window, "Display", setup);
+            var connectionAction = (Button)Field(window, "NextActionButton");
+            Assert(connectionAction.BorderThickness == new Thickness(0) && connectionAction.Height == ((Button)Field(window, "CheckUpdatesButton")).Height
+                && ((SolidColorBrush)connectionAction.Background).Color == ((SolidColorBrush)window.FindResource("AccentDeep")).Color
+                && ((SolidColorBrush)connectionAction.Foreground).Color == Colors.White, "Connection setup uses the compact filled primary button without an outline");
             Assert(((TextBlock)Field(window, "DiagnosticSummary")).Text == "Нужна настройка", "empty connection is setup, not a counted problem");
             Assert(((TextBlock)Field(window, "ChecksHeroTitle")).Text == "Нужна настройка", "empty connection never says needs fixing");
             Assert(!((Button)Field(window, "StartButton")).IsEnabled && !(bool)Field(window, "ready"), "setup still blocks Windows launch");
@@ -615,6 +621,7 @@ internal static class LauncherLifecycleRegression
             Call(window, "Display", mixed);
             Assert(((TextBlock)Field(window, "DiagnosticSummary")).Text == "1 проблема" && ((TextBlock)Field(window, "StatusText")).Text == "Не хватает компонентов", "real failure takes priority even when setup blocker arrives first");
             Assert(((Button)Field(window, "NextActionButton")).Content.ToString() == "Восстановить компоненты" && SetupActionShown(window), "repair and connection setup paths remain available together");
+            Assert(((SolidColorBrush)((Button)Field(window, "NextActionButton")).Background).Color == ((SolidColorBrush)window.FindResource("Accent")).Color, "Changing from connection setup to recovery restores the existing recovery color");
             Call(window, "Display", setup); Call(window, "Display", Bridge.Failure("Shutdown was not confirmed"));
             Assert(((TextBlock)Field(window, "StatusText")).Text != "Подключение не выбрано" && ((string)Field(window, "reportText")).Contains("Shutdown was not confirmed"), "setup never replaces a shutdown failure");
             var partialFolders = Report("running", "running");

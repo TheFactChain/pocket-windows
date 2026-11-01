@@ -948,7 +948,9 @@ namespace WindowsClaude.Launcher
             bool restore = blocker != null && (suggestedAction == "prepare" || suggestedAction == "repair_gateway" || suggestedAction == "recover_session");
             // Restoring needs one short line; the full explanation stays on the Проверка page.
             if (blocker != null) { string detail = Text(blocker, "detail", ""); int stop = detail.IndexOf(". "); NextStepText.Text = stop > 0 ? detail.Substring(0, stop + 1) : detail; }
-            NextActionButton.Style = (Style)FindResource(restore ? "Pill" : "SoftPill");
+            NextActionButton.Style = (Style)FindResource(restore || suggestedAction == "connection" ? "Pill" : "SoftPill");
+            if (suggestedAction == "connection") NextActionButton.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "AccentDeep");
+            else NextActionButton.ClearValue(System.Windows.Controls.Control.BackgroundProperty);
             Show(NextActionButton, !Bridge.Ok(result) && !stopAvailable);
             if (!Bridge.Ok(result))
             {
