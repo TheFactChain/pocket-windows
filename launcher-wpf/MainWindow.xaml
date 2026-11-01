@@ -72,15 +72,41 @@
                 <!-- Home -->
                 <DockPanel x:Name="HomePage">
                     <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                        <Border Grid.Row="0" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Top">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                        <!-- Two cards above the technical rows: the shop (bright) and technical support, both open the shop bot in Telegram -->
+                        <StackPanel Grid.Row="0">
+                        <Border x:Name="ShopGroup" Style="{StaticResource GroupBox}" Background="{StaticResource AccentDeep}" Margin="0,0,0,8" RenderTransformOrigin="0.5,0.5">
+                            <Button x:Name="ShopCard" Style="{StaticResource Row}" Padding="16,8" Click="OnShopCard" AutomationProperties.Name="Магазин">
+                                <DockPanel>
+                                    <Border x:Name="ShopPrice" DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="White" VerticalAlignment="Center"><TextBlock x:Name="ShopFrom" Text="от 900 ₽" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentDeep}" /></Border>
+                                    <Border Width="30" Height="30" CornerRadius="9" Background="White" Margin="0,0,14,0"><ui:SymbolIcon Symbol="ShoppingBag24" FontSize="17" Foreground="{StaticResource AccentDeep}" /></Border>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Магазин" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+                                        <TextBlock x:Name="ShopCaption" Text="Подписки и подключение" FontSize="12.5" Foreground="White" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Button>
+                        </Border>
+                        <Border x:Name="SupportGroup" Style="{StaticResource GroupBox}" Margin="0,0,0,12">
+                            <Button x:Name="SupportRow" Style="{StaticResource Row}" Padding="16,8" Click="OnSupportRow" AutomationProperties.Name="Тех. поддержка">
+                                <DockPanel>
+                                    <Border Width="30" Height="30" CornerRadius="9" Background="#34C759" Margin="0,0,14,0"><ui:SymbolIcon Symbol="Chat24" FontSize="17" Foreground="White" /></Border>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Тех. поддержка" Style="{StaticResource RowText}" />
+                                        <TextBlock Text="Напиши нам в Telegram, ответим в чате" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Button>
+                        </Border>
+                        </StackPanel>
+                        <Border Grid.Row="1" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Top">
                             <StackPanel>
                                 <Button x:Name="ConnectionRow" Style="{StaticResource Row}" Padding="16,8" Click="OnConnectionRow" ToolTip="Ctrl+2">
                                     <DockPanel>
                                         <Border Width="30" Height="30" CornerRadius="9" Background="#3390EC" Margin="0,0,14,0"><ui:SymbolIcon Symbol="Globe24" FontSize="17" Foreground="White" /></Border>
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock x:Name="ConnectionValue" Text="Добавить подключение" Style="{StaticResource RowText}" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="ConnectionDetail" Text="Вставь ссылку от своего Proxy или купи ниже" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                            <TextBlock x:Name="ConnectionDetail" Text="Вставь свою ссылку или купи Proxy в магазине" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                                         </StackPanel>
                                     </DockPanel>
                                 </Button>
@@ -109,7 +135,7 @@
                                 </Button>
                             </StackPanel>
                         </Border>
-                        <Border x:Name="UpdateGroup" Grid.Row="1" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Center">
+                        <Border x:Name="UpdateGroup" Grid.Row="2" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Bottom">
                             <Button x:Name="UpdateRow" Style="{StaticResource Row}" Padding="16,6" Click="OnUpdatesRow" AutomationProperties.Name="Обновления">
                                 <DockPanel>
                                     <Border x:Name="UpdatePill" DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E3F7E8" VerticalAlignment="Center" Visibility="Collapsed"><TextBlock Text="Доступно" FontSize="12.5" FontWeight="SemiBold" Foreground="#1E7A36" /></Border>
@@ -120,31 +146,6 @@
                                     </StackPanel>
                                 </DockPanel>
                             </Button>
-                        </Border>
-                        <Border x:Name="ShopGroup" Grid.Row="2" Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Bottom" RenderTransformOrigin="0.5,0.5">
-                            <StackPanel>
-                                <Button x:Name="ProxyRow" Style="{StaticResource Row}" Padding="16,6" Click="OnBuyProxy">
-                                    <DockPanel>
-                                        <Border x:Name="ProxyPrice" DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E9F2FD" VerticalAlignment="Center"><TextBlock Text="900 ₽" FontSize="12.5" FontWeight="SemiBold" Foreground="#1C5A9A" /></Border>
-                                        <Border Width="30" Height="30" CornerRadius="9" Background="#3390EC" Margin="0,0,14,0"><ui:SymbolIcon Symbol="ShieldLock24" FontSize="17" Foreground="White" /></Border>
-                                        <StackPanel VerticalAlignment="Center">
-                                            <TextBlock Text="Proxy" Style="{StaticResource RowText}" />
-                                            <TextBlock Text="Личный, настроен, с поддержкой" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                        </StackPanel>
-                                    </DockPanel>
-                                </Button>
-                                <Border Style="{StaticResource Separator}" />
-                                <Button x:Name="ClaudeRow" Style="{StaticResource Row}" Padding="16,6" Click="OnClaude">
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E9F2FD" VerticalAlignment="Center"><TextBlock Text="2 100 ₽" FontSize="12.5" FontWeight="SemiBold" Foreground="#1C5A9A" /></Border>
-                                        <Border Width="30" Height="30" CornerRadius="9" Background="#D97757" Margin="0,0,14,0"><Viewbox Width="27" Height="27"><Canvas Width="1280" Height="1280"><Canvas.Resources><Style TargetType="Polygon"><Setter Property="Fill" Value="White" /></Style></Canvas.Resources><Polygon Points="468,153 392,191 593,686 737,614" /><Polygon Points="767,199 713,191 613,642 717,658" /><Polygon Points="989,316 911,254 590,592 740,708" /><Polygon Points="1106,597 1094,539 654,594 676,706" /><Polygon Points="1088,772 1102,698 679,580 651,720" /><Polygon Points="992,967 1024,929 696,614 634,686" /><Polygon Points="852,1045 904,1015 715,622 615,678" /><Polygon Points="603,1106 657,1110 717,654 613,646" /><Polygon Points="373,1014 417,1046 708,680 622,620" /><Polygon Points="261,865 289,911 692,695 638,605" /><Polygon Points="173,607 171,657 663,697 667,603" /><Polygon Points="267,343 233,393 633,697 697,603" /><Ellipse Canvas.Left="535" Canvas.Top="520" Width="260" Height="260" Fill="White" /></Canvas></Viewbox></Border>
-                                        <StackPanel VerticalAlignment="Center">
-                                            <TextBlock Text="Claude Pro" Style="{StaticResource RowText}" />
-                                            <TextBlock Text="Оформим подписку за тебя" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                        </StackPanel>
-                                    </DockPanel>
-                                </Button>
-                            </StackPanel>
                         </Border>
                     </Grid>
                 </DockPanel>
@@ -166,7 +167,7 @@
                                 <StackPanel>
                                     <Button x:Name="BuyRow" Style="{StaticResource Row}" Click="OnBuyProxy">
                                         <DockPanel>
-                                            <Border DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E9F2FD" VerticalAlignment="Center"><TextBlock Text="900 ₽" FontSize="12.5" FontWeight="SemiBold" Foreground="#1C5A9A" /></Border>
+                                            <Border DockPanel.Dock="Right" CornerRadius="12" Padding="11,4" Background="#E9F2FD" VerticalAlignment="Center"><TextBlock x:Name="BuyPriceText" Text="900 ₽" FontSize="12.5" FontWeight="SemiBold" Foreground="#1C5A9A" /></Border>
                                             <Border Width="30" Height="30" CornerRadius="9" Background="{StaticResource Accent}" Margin="0,0,14,0"><ui:SymbolIcon Symbol="ShieldLock24" FontSize="17" Foreground="White" /></Border>
                                             <StackPanel VerticalAlignment="Center">
                                                 <TextBlock Text="Купить Proxy" Style="{StaticResource RowText}" Foreground="{StaticResource Accent}" />
@@ -187,6 +188,14 @@
                             </Border>
                             <TextBlock x:Name="ProfileStateText" Style="{StaticResource Caption}" HorizontalAlignment="Center" Margin="0,8,0,0" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                           </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- Shop: the catalog rows, filled in code; a tap opens the bot -->
+                        <ScrollViewer x:Name="ShopPane" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden" PanningMode="VerticalOnly">
+                            <StackPanel>
+                                <Border Style="{StaticResource GroupBox}" Margin="0"><StackPanel x:Name="ShopList" /></Border>
+                                <TextBlock x:Name="ShopNote" Style="{StaticResource Caption}" TextAlignment="Center" Margin="12,8,12,0" Text="Оплата и выдача в Telegram, бот подскажет каждый шаг." />
+                            </StackPanel>
                         </ScrollViewer>
 
                         <!-- Windows settings, saved automatically -->
@@ -281,36 +290,38 @@
                     </StackPanel>
                 </DockPanel>
 
-                        <!-- Updates: the version, then one card filling the page with the state, the progress and the two actions. Nothing scrolls. -->
+                        <!-- Updates: the version, then one card with the state, the progress and the actions. Nothing scrolls and nothing is cut: texts are short and trim with an ellipsis. -->
                         <DockPanel x:Name="UpdatesPane" Visibility="Collapsed">
-                            <Border DockPanel.Dock="Top" Style="{StaticResource GroupBox}" Padding="16,12" Margin="0,0,0,10">
+                            <Border DockPanel.Dock="Top" Style="{StaticResource GroupBox}" Padding="14,10" Margin="0,0,0,8">
                                 <DockPanel>
-                                    <Border Width="38" Height="38" CornerRadius="12" Background="#E9F2FD" Margin="0,0,12,0"><ui:SymbolIcon Symbol="ArrowDownload24" FontSize="21" Foreground="#3390EC" /></Border>
+                                    <Border Width="32" Height="32" CornerRadius="10" Background="#E9F2FD" Margin="0,0,12,0"><ui:SymbolIcon Symbol="ArrowDownload24" FontSize="18" Foreground="#3390EC" /></Border>
                                     <StackPanel VerticalAlignment="Center">
                                         <TextBlock Text="Pocket Windows" Style="{StaticResource RowText}" FontWeight="SemiBold" />
-                                        <TextBlock x:Name="VersionText" Style="{StaticResource Caption}" Margin="0,2,0,0" />
+                                        <TextBlock x:Name="VersionText" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
                             <!-- The badge shows the state at a glance; the title names the stage, the line below explains it, the percent sits by its bar -->
-                            <Border Style="{StaticResource GroupBox}" Padding="18,16" Margin="0">
+                            <Border Style="{StaticResource GroupBox}" Padding="16,12" Margin="0">
                                 <DockPanel>
                                     <StackPanel DockPanel.Dock="Bottom">
-                                        <DockPanel Margin="0,0,0,12">
+                                        <DockPanel Margin="0,0,0,10">
                                             <TextBlock x:Name="UpdatePercent" DockPanel.Dock="Right" FontSize="13.5" FontWeight="SemiBold" Foreground="#3390EC" VerticalAlignment="Center" Margin="10,0,0,0" Visibility="Collapsed" />
                                             <ProgressBar x:Name="UpdateProgress" Height="6" Minimum="0" Maximum="100" Foreground="#3390EC" Background="#E9F2FD" VerticalAlignment="Center" Visibility="Collapsed" />
                                         </DockPanel>
-                                        <UniformGrid Columns="2">
-                                            <Button x:Name="CheckUpdatesButton" Style="{StaticResource SoftPill}" Content="Проверить" Click="OnCheckUpdates" Height="40" FontSize="14.5" Margin="0,0,5,0" />
-                                            <Button x:Name="InstallUpdateButton" Style="{StaticResource Pill}" Content="Обновить" Click="OnUpdate" Height="40" FontSize="14.5" Margin="5,0,0,0" />
-                                        </UniformGrid>
+                                        <!-- Idle: one main button, or Проверить beside Обновить. Checking: none. Updating: only the text action Отменить. -->
+                                        <Grid Height="40">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Button x:Name="CheckUpdatesButton" Grid.ColumnSpan="2" Style="{StaticResource Pill}" Content="Проверить" Click="OnCheckUpdates" Height="40" FontSize="14.5" />
+                                            <Button x:Name="InstallUpdateButton" Grid.Column="1" Style="{StaticResource Pill}" Content="Обновить" Click="OnUpdate" Height="40" FontSize="14.5" Margin="5,0,0,0" Visibility="Collapsed" />
+                                        </Grid>
                                     </StackPanel>
-                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,12">
-                                        <Border x:Name="UpdateBadge" Width="64" Height="64" CornerRadius="32" Background="#E9F2FD" HorizontalAlignment="Center">
-                                            <ui:SymbolIcon x:Name="UpdateGlyph" Symbol="ArrowDownload24" FontSize="32" Foreground="#3390EC" />
+                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Stretch" Margin="0,0,0,8">
+                                        <Border x:Name="UpdateBadge" Width="48" Height="48" CornerRadius="24" Background="#E9F2FD" HorizontalAlignment="Center">
+                                            <ui:SymbolIcon x:Name="UpdateGlyph" Symbol="ArrowDownload24" FontSize="26" Foreground="#3390EC" />
                                         </Border>
-                                        <TextBlock x:Name="UpdateStatusTitle" Text="Проверить новую версию" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,12,0,0" />
-                                        <TextBlock x:Name="UpdateStatusText" Text="Новая версия проверяется сама. Можно проверить и вручную." Style="{StaticResource Caption}" FontSize="13" TextAlignment="Center" TextWrapping="Wrap" Margin="8,6,8,0" MaxHeight="54" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="UpdateStatusTitle" Text="Проверить новую версию" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource Ink}" TextAlignment="Center" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,10,0,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                        <TextBlock x:Name="UpdateStatusText" Text="Версия проверяется сама, можно и вручную." Style="{StaticResource Caption}" FontSize="13" TextAlignment="Center" TextWrapping="Wrap" Margin="6,4,6,0" MaxHeight="54" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -332,12 +343,15 @@
                                 </DockPanel>
                             </Border>
                             <!-- Repairs live on the problem rows; the page keeps one action of its own -->
-                            <Button DockPanel.Dock="Bottom" Style="{StaticResource SoftPill}" Height="40" FontSize="14.5" Margin="0,8,0,0" Click="OnReportProblem" ToolTip="Опиши проблему, журналы приложатся сами">
-                                <StackPanel Orientation="Horizontal">
-                                    <ui:SymbolIcon Symbol="ChatWarning20" FontSize="17" Margin="0,0,8,0" VerticalAlignment="Center" />
-                                    <TextBlock Text="Сообщить о проблеме" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
+                            <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                                <Button x:Name="ChecksShopButton" DockPanel.Dock="Right" Style="{StaticResource TextAction}" FontSize="14.5" Content="Магазин" Click="OnChecksShop" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip="Proxy и подписки" />
+                                <Button Style="{StaticResource SoftPill}" Height="40" FontSize="14.5" Click="OnReportProblem" ToolTip="Опиши проблему, журналы приложатся сами">
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:SymbolIcon Symbol="ChatWarning20" FontSize="17" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="Сообщить о проблеме" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </DockPanel>
                             <Border Style="{StaticResource GroupBox}" Margin="0" VerticalAlignment="Top">
                                 <ScrollViewer VerticalScrollBarVisibility="Hidden" PanningMode="VerticalOnly">
                                     <StackPanel x:Name="CheckCards" Margin="0,4" />
@@ -517,27 +531,35 @@
                             <Button Style="{StaticResource Pill}" Height="40" FontSize="15" Content="Выбрать файл" Click="OnExportChoose" HorizontalAlignment="Right" />
                         </StackPanel>
 
-                        <!-- Problem report: a description plus a cleaned log package. The draft survives closing. -->
-                        <StackPanel x:Name="ReportSheet" Visibility="Collapsed">
-                            <Border Style="{StaticResource GroupBox}" Padding="16,10" Margin="0,0,0,10">
+                        <!-- Problem report: a big description, then one row with the screenshots and the Telegram contact. The draft survives closing. -->
+                        <StackPanel x:Name="ReportSheet" Visibility="Collapsed" PreviewKeyDown="OnReportKey">
+                            <Border Style="{StaticResource GroupBox}" Padding="14,10" Margin="0,0,0,8">
                                 <StackPanel>
                                     <TextBlock Text="Что произошло?" Style="{StaticResource Caption}" Margin="2,0,0,4" />
-                                    <TextBox x:Name="ReportWhat" Style="{StaticResource Area}" Height="60" MaxLength="4000" TextChanged="OnReportEdited" />
-                                    <TextBlock Text="Как повторить, по желанию" Style="{StaticResource Caption}" Margin="2,6,0,4" />
-                                    <TextBox x:Name="ReportSteps" Style="{StaticResource Area}" Height="38" MaxLength="4000" TextChanged="OnReportEdited" />
-                                    <TextBlock Text="Контакт для ответа: Telegram или почта" Style="{StaticResource Caption}" Margin="2,6,0,4" />
-                                    <TextBox x:Name="ReportContact" Style="{StaticResource Field}" Height="34" MaxLength="200" TextChanged="OnReportEdited" />
+                                    <TextBox x:Name="ReportWhat" Style="{StaticResource Area}" Height="126" MaxLength="4000" TextChanged="OnReportEdited" />
+                                    <DockPanel Margin="0,8,0,0">
+                                        <Grid DockPanel.Dock="Right" Width="188" Margin="10,0,0,0" VerticalAlignment="Center">
+                                            <TextBox x:Name="ReportContact" Style="{StaticResource Field}" Height="34" MaxLength="200" TextChanged="OnReportEdited" AutomationProperties.Name="Telegram для ответа" />
+                                            <TextBlock x:Name="ReportContactHint" Text="Telegram, @имя" Style="{StaticResource FormHint}" Margin="14,0,0,0" />
+                                        </Grid>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button x:Name="ReportImagesButton" Style="{StaticResource SoftPill}" Height="34" FontSize="13" Click="OnReportImages" ToolTip="Снимок можно вставить из буфера: Ctrl+V">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <ui:SymbolIcon Symbol="ImageAdd20" FontSize="16" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="Добавить снимок" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <StackPanel x:Name="ReportThumbs" Orientation="Horizontal" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </DockPanel>
                                 </StackPanel>
                             </Border>
-                            <DockPanel Margin="4,0,4,8">
-                                <Button x:Name="ReportImagesButton" DockPanel.Dock="Right" Style="{StaticResource TextAction}" FontSize="13" Content="Добавить снимок" Click="OnReportImages" Margin="0,-4,-7,0" VerticalAlignment="Top" />
-                                <TextBlock x:Name="ReportContents" Style="{StaticResource Caption}" Text="Приложим журналы запуска, проверку и историю событий. Пути, имена и пароли вычищаются." />
-                            </DockPanel>
-                            <!-- Sending is the path; saving a ZIP appears only when sending failed -->
+                            <!-- Sending is the path; saving a ZIP appears only when sending failed. The note on the left says what goes along. -->
                             <DockPanel>
-                                <Button x:Name="ReportSendButton" DockPanel.Dock="Right" Style="{StaticResource Pill}" Height="40" FontSize="15" Content="Отправить" Click="OnReportSend" Margin="10,0,0,0" />
-                                <Button x:Name="ReportSaveButton" DockPanel.Dock="Right" Style="{StaticResource SoftPill}" Height="40" FontSize="15" Content="Сохранить ZIP" Click="OnReportSave" Visibility="Collapsed" />
-                                <Grid />
+                                <Button x:Name="ReportSendButton" DockPanel.Dock="Right" Style="{StaticResource Pill}" Height="40" MinWidth="124" FontSize="15" Content="Отправить" Click="OnReportSend" Margin="10,0,0,0" />
+                                <Button x:Name="ReportSaveButton" DockPanel.Dock="Right" Style="{StaticResource SoftPill}" Height="40" MinWidth="124" FontSize="15" Content="Сохранить ZIP" Click="OnReportSave" Visibility="Collapsed" />
+                                <TextBlock x:Name="ReportContents" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="4,0,0,0" MaxHeight="52" TextTrimming="CharacterEllipsis"
+                                           Text="Журналы очищаются от путей, имён и паролей. Снимки не очищаются: на них могут быть личные данные." />
                             </DockPanel>
                         </StackPanel>
 

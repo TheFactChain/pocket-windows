@@ -245,9 +245,61 @@ internal static class LauncherLifecycleRegression
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.1", Repair = true });
             Call(window, "ShowUpdateOffer");
             Assert(((Border)Field(window, "UpdatePill")).Visibility == Visibility.Collapsed && ((Button)Field(window, "InstallUpdateButton")).Visibility == Visibility.Visible, "Current-version repair is available without a new-version notification");
-            Assert(Buttons((DependencyObject)Field(window, "UpdatesPane")).Count == 2 && ((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Восстановить файлы", "At the latest version the action is named repair, not update");
+            Assert(Buttons((DependencyObject)Field(window, "UpdatesPane")).Count == 2 && ((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Восстановить", "At the latest version the action is named repair, not update");
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
             Assert(((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Обновить", "A newer release is offered as an update");
+            // No pale inactive button: Check is the one main button without an offer, nothing at all while checking.
+            Set(window, "updateOffer", null); Call(window, "ShowUpdateOffer");
+            Assert(((Button)Field(window, "CheckUpdatesButton")).Visibility == Visibility.Visible && ((Button)Field(window, "InstallUpdateButton")).Visibility == Visibility.Collapsed, "Without an offer Check is the single main button");
+            Set(window, "checkingUpdate", true); Call(window, "ShowUpdateOffer");
+            Assert(((Button)Field(window, "CheckUpdatesButton")).Visibility == Visibility.Collapsed && ((Button)Field(window, "InstallUpdateButton")).Visibility == Visibility.Collapsed, "While checking no inactive button stays on the page");
+            Set(window, "checkingUpdate", false);
+            Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
+            var shopWindow = Window();
+            Assert(((StackPanel)Field(shopWindow, "ShopList")).Children.OfType<Button>().Count() == 4, "The shop page lists the four built-in offers");
+            Assert(((TextBlock)Field(shopWindow, "ShopFrom")).Text == "от 550\u00a0₽", "The home card shows the lowest price");
+            Assert(((Button)Field(shopWindow, "SupportRow")).IsVisible || ((Button)Field(shopWindow, "SupportRow")).Visibility == Visibility.Visible, "The home page has the technical support row next to the shop card");
+            Assert(((TextBlock)Field(shopWindow, "ShopCaption")).Text == "Подписки и подключение", "The shop card names no product: the home page shows only the shop and the support");
+            Assert(typeof(MainWindow).GetField("ProxyRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null && typeof(MainWindow).GetField("ClaudeRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null, "Proxy and Claude Pro rows left the home page");
+            Call(shopWindow, "Navigate", AppPage.Shop);
+            Assert((AppPage)Field(shopWindow, "currentPage") == AppPage.Shop && ((UIElement)Field(shopWindow, "ShopPane")).Visibility == Visibility.Visible, "The shop opens as a page like the settings");
+            Assert(typeof(MainWindow).GetField("ReportSteps", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null, "The report has no separate steps field");
+            BugReport.ClearDraft(Bridge.Root);
+            Call(shopWindow, "OnReportProblem", null, new RoutedEventArgs());
+            Assert(((TextBox)Field(shopWindow, "ReportWhat")).Height >= 120, "The report description is at least twice as tall as before");
+            ((TextBox)Field(shopWindow, "ReportContact")).Text = "@tester";
+            var secondWindow = Window(); BugReport.ClearDraft(Bridge.Root);
+            Call(secondWindow, "OnReportProblem", null, new RoutedEventArgs());
+            Assert(((TextBox)Field(secondWindow, "ReportContact")).Text == "@tester", "The contact is remembered from the last report");
+            Call(secondWindow, "AddReportImages", (object)new[] { "a.png", "b.png", "c.png", "d.png" });
+            Assert(((List<string>)Field(secondWindow, "reportImages")).Count == 3 && ((Button)Field(secondWindow, "ReportImagesButton")).Visibility == Visibility.Collapsed, "At most three snapshots, the add button goes away at three");
+            BugReport.ClearDraft(Bridge.Root);
+            string legacySteps = new string('s', 4000);
+            BugReport.SaveDraft(Bridge.Root, new Dictionary<string, object> { { "report_id", BugReport.NewId() }, { "what", new string('w', 4000) }, { "steps", legacySteps }, { "contact", "@old" } });
+            var legacyWindow = Window(); Call(legacyWindow, "OnReportProblem", null, new RoutedEventArgs());
+            ((TextBox)Field(legacyWindow, "ReportContact")).Text = "@changed";
+            var preservedDraft = BugReport.LoadDraft(Bridge.Root);
+            Assert(preservedDraft.ContainsKey("steps") && (string)preservedDraft["steps"] == legacySteps, "Editing an old draft preserves all its separate steps");
+            object collectedReport = null;
+            Bridge.Handler = (action, payload) => { if (action == "collect-report") collectedReport = payload; return Task.FromResult(new Dictionary<string, object> { { "ok", true }, { "report", new Dictionary<string, object> { { "zip", "report.zip" } } } }); };
+            var builtReport = (Task<string>)Call(legacyWindow, "BuildReportAsync"); Pump(() => builtReport.IsCompleted);
+            var collectedFields = (Dictionary<string, object>)collectedReport;
+            Assert((string)collectedFields["steps"] == legacySteps && ((string)collectedFields["what"]).Length == 4000, "Sending an old draft retains both complete text fields within their limits");
+            var snapshotPaths = new List<string>();
+            for (int index = 0; index < 3; index++)
+            {
+                string path = System.IO.Path.Combine(Bridge.Root, "report-snapshot-" + index + ".png");
+                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4)));
+                using (var file = System.IO.File.Create(path)) encoder.Save(file);
+                snapshotPaths.Add(path);
+            }
+            Call(legacyWindow, "AddReportImages", (object)snapshotPaths.ToArray());
+            var removeSnapshot = ((StackPanel)Field(legacyWindow, "ReportThumbs")).Children.OfType<Button>().FirstOrDefault();
+            Assert(removeSnapshot != null && removeSnapshot.Focusable && System.Windows.Automation.AutomationProperties.GetName(removeSnapshot).Contains("Убрать снимок"), "A snapshot exposes a named keyboard-accessible remove action");
+            removeSnapshot.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(((List<string>)Field(legacyWindow, "reportImages")).Count == 2 && ((Button)Field(legacyWindow, "ReportImagesButton")).Visibility == Visibility.Visible, "Removing a snapshot restores the add action after reaching the three-image limit");
+            BugReport.ClearDraft(Bridge.Root);
+            Bridge.Calls.Clear();
             double barBefore = -1;
             foreach (var step in new[] { new object[] { "bootstrap", 10, 10 }, new object[] { "scanning", null, null }, new object[] { "planned", null, null }, new object[] { "scanning", null, null },
                 new object[] { "downloading", 0, 100 }, new object[] { "downloading", 50, 100 }, new object[] { "assembling", 1, 4 }, new object[] { "prepared", null, null } })
@@ -267,7 +319,7 @@ internal static class LauncherLifecycleRegression
             using (var updateCancellation = new System.Threading.CancellationTokenSource())
             {
                 Set(window, "updating", true); Set(window, "updateCancel", updateCancellation); Call(window, "ShowUpdateOffer");
-                Assert(((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Отменить" && !((Button)Field(window, "CheckUpdatesButton")).IsEnabled, "Update becomes Cancel while Check is disabled");
+                Assert(((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Отменить" && !((Button)Field(window, "CheckUpdatesButton")).IsEnabled && ((Button)Field(window, "CheckUpdatesButton")).Visibility == Visibility.Collapsed, "Update becomes Cancel while Check is disabled and hidden");
                 Call(window, "OnUpdate", null, null); Assert(updateCancellation.IsCancellationRequested, "The same Update action cancels work");
                 Set(window, "updating", false); Set(window, "updateCancel", null);
             }

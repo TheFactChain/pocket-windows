@@ -24,7 +24,7 @@ using Forms = System.Windows.Forms;
 
 namespace WindowsClaude.Launcher
 {
-    public enum AppPage { Home, Connection, Settings, Diagnostics, Updates, Help }
+    public enum AppPage { Home, Connection, Settings, Diagnostics, Updates, Shop, Help }
 
     // An unconfirmed operation blocks everything except diagnostics, the panel hides to the tray
     // while Windows runs, status polls every 3 s.
@@ -55,7 +55,7 @@ namespace WindowsClaude.Launcher
         readonly List<UIElement> checkActions = new List<UIElement>();
         List<Dictionary<string, object>> shownChecks = new List<Dictionary<string, object>>(); string shownMessage = ""; bool showPassed;
         // Problem report: one id per report until it is sent, so a retry never creates a second card.
-        string reportId, reportZip, reportStatus = ""; readonly List<string> reportImages = new List<string>(); bool loadingDraft, reportBusy, reportSendFailed;
+        string reportId, reportZip, reportStatus = "", legacyReportSteps = ""; readonly List<string> reportImages = new List<string>(); bool loadingDraft, reportBusy, reportSendFailed;
         int operationRevision, attentionPolls; string shownStatus, lastAttention;
         bool trayNoticeShown, displayNoticeShown, attentionNoticeShown, trayPromotionStarted, runtimePollFailed;
         readonly List<string> folders = new List<string>();
@@ -92,6 +92,7 @@ namespace WindowsClaude.Launcher
             for (int index = 0; index < Modes.GetLength(0); index++) ResolutionBox.Items.Add(Modes[index, 0] + " × " + Modes[index, 1]);
             VersionText.Text = ReleaseInfo.Read(Bridge.Root).DisplayText;
             UpdateCaption.Text = VersionText.Text;
+            shopItems = Shop.Load(Bridge.Root); ApplyCatalog();
 
             InputBindings.Add(new KeyBinding(new Command(() => Navigate(AppPage.Connection)), Key.D2, ModifierKeys.Control));
             InputBindings.Add(new KeyBinding(new Command(() => Navigate(AppPage.Help)), Key.F1, ModifierKeys.None));
@@ -179,9 +180,9 @@ namespace WindowsClaude.Launcher
             currentPage = page;
             if (page != AppPage.Home)
             {
-                PageTitle.Text = page == AppPage.Connection ? "Подключения" : page == AppPage.Settings ? "Настройки" : page == AppPage.Updates ? "Обновления" : "Проверка";
+                PageTitle.Text = page == AppPage.Connection ? "Подключения" : page == AppPage.Settings ? "Настройки" : page == AppPage.Updates ? "Обновления" : page == AppPage.Shop ? "Магазин" : "Проверка";
                 Show(ConnectionsPane, page == AppPage.Connection); Show(SettingsPane, page == AppPage.Settings); Show(ChecksPanel, page == AppPage.Diagnostics);
-                Show(UpdatesPane, page == AppPage.Updates);
+                Show(UpdatesPane, page == AppPage.Updates); Show(ShopPane, page == AppPage.Shop);
                 Show(RefreshButton, page == AppPage.Diagnostics);
             }
             if (page != AppPage.Home && !forward) return; // page to page: content already swapped
@@ -506,12 +507,19 @@ namespace WindowsClaude.Launcher
         }
         void OnRepairGateway(object sender, RoutedEventArgs e) { var task = RunAction("repair-gateway", false); }
         void OnPrepareHost(object sender, RoutedEventArgs e) { var task = RunAction("prepare-host", false); }
+        const string ReportNote = "Журналы очищаются от путей, имён и паролей. Снимки не очищаются: на них могут быть личные данные.";
+        string shownThumbs = "";
+
         void OnReportProblem(object sender, RoutedEventArgs e)
         {
             var draft = BugReport.LoadDraft(Bridge.Root);
             loadingDraft = true;
             reportId = Text(draft, "report_id", reportId ?? BugReport.NewId());
-            ReportWhat.Text = Text(draft, "what", ReportWhat.Text); ReportSteps.Text = Text(draft, "steps", ReportSteps.Text); ReportContact.Text = Text(draft, "contact", ReportContact.Text);
+            ReportWhat.Text = Text(draft, "what", ReportWhat.Text);
+            legacyReportSteps = Text(draft, "steps", "");
+            // The contact outlives the draft: it is the one thing nobody wants to type twice.
+            string contact = Text(draft, "contact", "");
+            ReportContact.Text = contact.Length > 0 ? contact : ReportContact.Text.Length > 0 ? ReportContact.Text : BugReport.LoadContact(Bridge.Root);
             reportImages.Clear();
             if (draft != null && draft.ContainsKey("images") && draft["images"] is IEnumerable)
                 reportImages.AddRange(((IEnumerable)draft["images"]).Cast<object>().Select(Convert.ToString).Where(File.Exists).Take(3));
@@ -523,15 +531,18 @@ namespace WindowsClaude.Launcher
 
         void ShowReportState(string status)
         {
-            ReportImagesButton.Content = reportImages.Count == 0 ? "Добавить снимок" : "Снимков: " + reportImages.Count;
-            // The status takes the place of the contents line, so the card keeps its height and its buttons.
+            // Three snapshots is the limit: the add button goes away instead of standing there pale.
+            Show(ReportImagesButton, reportImages.Count < 3);
+            RenderReportThumbs();
+            Show(ReportContactHint, ReportContact.Text.Length == 0);
+            // The status takes the place of the note, so the card keeps its height and its buttons.
             reportStatus = status ?? "";
-            ReportContents.Text = reportStatus.Length > 0 ? reportStatus : "Приложим журналы запуска, проверку и историю событий. Пути, имена и пароли вычищаются.";
+            ReportContents.Text = reportStatus.Length > 0 ? reportStatus : ReportNote;
             ReportContents.Foreground = reportStatus.Length > 0 ? Ink : Grey;
             Show(ReportSaveButton, reportSendFailed);
             ReportSaveButton.IsEnabled = ReportSendButton.IsEnabled = ReportImagesButton.IsEnabled = !reportBusy;
             // Fields stay locked while packing, so the package always matches what is on screen.
-            ReportWhat.IsReadOnly = ReportSteps.IsReadOnly = ReportContact.IsReadOnly = reportBusy;
+            ReportWhat.IsReadOnly = ReportContact.IsReadOnly = reportBusy;
         }
 
         void OnReportEdited(object sender, TextChangedEventArgs e)
@@ -540,38 +551,112 @@ namespace WindowsClaude.Launcher
             // A changed description needs a new package; after a send attempt also a new id, since the receiver keeps its first archive.
             if (reportId == null || reportSendFailed) { reportId = BugReport.NewId(); reportSendFailed = false; Show(ReportSaveButton, false); }
             reportZip = null;
-            BugReport.SaveDraft(Bridge.Root, new Dictionary<string, object> { { "report_id", reportId }, { "what", ReportWhat.Text },
-                { "steps", ReportSteps.Text }, { "contact", ReportContact.Text }, { "images", reportImages.ToArray() } });
+            Show(ReportContactHint, ReportContact.Text.Length == 0);
+            BugReport.SaveDraft(Bridge.Root, new Dictionary<string, object> { { "report_id", reportId }, { "what", ReportWhat.Text }, { "steps", legacyReportSteps },
+                { "contact", ReportContact.Text }, { "images", reportImages.ToArray() } });
+            BugReport.SaveContact(Bridge.Root, ReportContact.Text);
         }
 
         void OnReportImages(object sender, RoutedEventArgs e)
         {
             var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Снимки (PNG, JPEG)|*.png;*.jpg;*.jpeg", Multiselect = true, Title = "Снимки к отчёту, до трёх" };
-            if (dialog.ShowDialog(this) != true) return;
-            reportImages.Clear(); reportImages.AddRange(dialog.FileNames.Take(3));
-            OnReportEdited(sender, null);
-            ShowReportState(dialog.FileNames.Length > 3 ? "Взяты первые три снимка." : null);
+            if (dialog.ShowDialog(this) == true) AddReportImages(dialog.FileNames);
+        }
+
+        void AddReportImages(IEnumerable<string> paths)
+        {
+            var fresh = paths.Where(path => !reportImages.Contains(path)).ToList();
+            int room = 3 - reportImages.Count;
+            reportImages.AddRange(fresh.Take(room));
+            OnReportEdited(null, null);
+            ShowReportState(fresh.Count > room ? "Взяты только три снимка." : null);
+        }
+
+        // Ctrl+V with a picture on the clipboard (Win+Shift+S, Print Screen) or copied PNG/JPEG files adds snapshots; text still pastes into the field.
+        void OnReportKey(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.V || (Keyboard.Modifiers & ModifierKeys.Control) == 0 || reportBusy) return;
+            try
+            {
+                if (Clipboard.ContainsText() && Keyboard.FocusedElement is System.Windows.Controls.TextBox) return;
+                if (Clipboard.ContainsImage())
+                {
+                    if (reportImages.Count >= 3) { ShowReportState("Снимков уже три: убери лишний."); e.Handled = true; return; }
+                    var picture = Clipboard.GetImage();
+                    if (picture == null) return;
+                    AddReportImages(new[] { SaveShot(picture) }); e.Handled = true;
+                }
+                else if (Clipboard.ContainsFileDropList())
+                {
+                    var files = Clipboard.GetFileDropList().Cast<string>().Where(path => new[] { ".png", ".jpg", ".jpeg" }.Contains(System.IO.Path.GetExtension(path).ToLowerInvariant()) && File.Exists(path)).ToArray();
+                    if (files.Length > 0) { AddReportImages(files); e.Handled = true; }
+                }
+            }
+            catch (Exception) { }  // the clipboard is busy or holds something else: the key falls through to the field
+        }
+
+        // PNG keeps text sharp; a very large one is saved as JPEG so it stays under the 5 MB the package takes per snapshot.
+        static string SaveShot(System.Windows.Media.Imaging.BitmapSource picture)
+        {
+            string folder = System.IO.Path.Combine(Bridge.Root, "logs", "reports", "shots"); Directory.CreateDirectory(folder);
+            string stem = System.IO.Path.Combine(folder, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
+            var frame = System.Windows.Media.Imaging.BitmapFrame.Create(picture);
+            var png = new System.Windows.Media.Imaging.PngBitmapEncoder(); png.Frames.Add(frame);
+            using (var memory = new MemoryStream())
+            {
+                png.Save(memory);
+                if (memory.Length <= 5 * 1024 * 1024 - 65536) { File.WriteAllBytes(stem + ".png", memory.ToArray()); return stem + ".png"; }
+            }
+            var jpeg = new System.Windows.Media.Imaging.JpegBitmapEncoder { QualityLevel = 85 }; jpeg.Frames.Add(frame);
+            using (var file = File.Create(stem + ".jpg")) jpeg.Save(file);
+            return stem + ".jpg";
+        }
+
+        void RenderReportThumbs()
+        {
+            string key = String.Join("|", reportImages);
+            if (key == shownThumbs) return;
+            shownThumbs = key; ReportThumbs.Children.Clear();
+            foreach (string path in reportImages.ToArray())
+            {
+                System.Windows.Media.Imaging.BitmapImage image;
+                try
+                {
+                    image = new System.Windows.Media.Imaging.BitmapImage();
+                    image.BeginInit(); image.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad; image.DecodePixelHeight = 68; image.UriSource = new Uri(path); image.EndInit(); image.Freeze();
+                }
+                catch (Exception) { continue; }  // an unreadable file gets no thumbnail; the package notes it
+                string own = path;
+                var remove = new Border { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Width = 16, Height = 16, CornerRadius = new CornerRadius(8), Margin = new Thickness(2),
+                    Background = new SolidColorBrush(Color.FromArgb(0x99, 0, 0, 0)), Child = new SymbolIcon { Symbol = SymbolRegular.Dismiss12, FontSize = 10, Foreground = Brushes.White } };
+                var thumb = new System.Windows.Controls.Button { Width = 44, Height = 34, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = Brushes.Transparent, Margin = new Thickness(0, 0, 6, 0), Cursor = Cursors.Hand,
+                    ToolTip = "Убрать снимок", Content = new Border { CornerRadius = new CornerRadius(8), ClipToBounds = true, Background = GreySoft,
+                        Child = new Grid { Children = { new System.Windows.Controls.Image { Source = image, Stretch = Stretch.UniformToFill }, remove } } } };
+                System.Windows.Automation.AutomationProperties.SetName(thumb, "Убрать снимок " + System.IO.Path.GetFileName(path));
+                thumb.Click += delegate { if (reportBusy) return; reportImages.Remove(own); OnReportEdited(null, null); ShowReportState(null); };
+                ReportThumbs.Children.Add(thumb);
+            }
         }
 
         // Collects with Python when it runs; otherwise a minimal package that says why the check is missing.
         async Task<string> BuildReportAsync()
         {
             if (reportZip != null && File.Exists(reportZip)) return reportZip;
-            var payload = new Dictionary<string, object> { { "report_id", reportId }, { "what", ReportWhat.Text }, { "steps", ReportSteps.Text },
+            var payload = new Dictionary<string, object> { { "report_id", reportId }, { "what", ReportWhat.Text }, { "steps", legacyReportSteps },
                 { "contact", ReportContact.Text }, { "images", reportImages.ToArray() } };
             var reply = await Run("collect-report", payload);
             var report = Child(reply, "report");
             if (Bridge.Ok(reply) && report != null) return reportZip = System.IO.Path.Combine(Bridge.Root, Text(report, "zip", "").Replace('/', '\\'));
             if (Bridge.KitProblem(Bridge.Root) == null) throw new InvalidOperationException(Bridge.Message(reply));
             // The controls are read here, on the UI thread; only the packing runs in the background.
-            string id = reportId, what = ReportWhat.Text, steps = ReportSteps.Text, contact = ReportContact.Text, reason = Bridge.Message(reply);
+            string id = reportId, what = ReportWhat.Text, steps = legacyReportSteps, contact = ReportContact.Text, reason = Bridge.Message(reply);
             return reportZip = await Task.Run(() => BugReport.MinimalZip(Bridge.Root, id, what, steps, contact, reason));
         }
 
         bool ReportFilled()
         {
             if (ReportWhat.Text.Trim().Length == 0) { ShowReportState("Опиши, что произошло."); ReportWhat.Focus(); return false; }
-            if (ReportContact.Text.Trim().Length < 3) { ShowReportState("Оставь Telegram или почту, чтобы мы могли ответить."); ReportContact.Focus(); return false; }
+            if (ReportContact.Text.Trim().Length < 3) { ShowReportState("Оставь Telegram, чтобы мы могли ответить."); ReportContact.Focus(); return false; }
             return true;
         }
 
@@ -604,8 +689,10 @@ namespace WindowsClaude.Launcher
                 Bridge.Event("report_sent", new Dictionary<string, object> { { "report_id", reportId }, { "issue_number", number } });
                 BugReport.ClearDraft(Bridge.Root);
                 ShowReportState("Отправлено, спасибо. Номер обращения: " + (number.Length > 0 ? number : reportId.Substring(0, 8)) + ".");
-                reportId = null; reportZip = null; reportImages.Clear(); reportSendFailed = false;
-                loadingDraft = true; ReportWhat.Text = ReportSteps.Text = ReportContact.Text = ""; loadingDraft = false;
+                reportId = null; reportZip = null; legacyReportSteps = ""; reportImages.Clear(); reportSendFailed = false;
+                // The description goes, the contact stays for next time; pasted snapshots were part of the sent package.
+                loadingDraft = true; ReportWhat.Text = ""; loadingDraft = false;
+                BugReport.ClearShots(Bridge.Root);
             }
             catch (Exception error)
             {
@@ -792,7 +879,7 @@ namespace WindowsClaude.Launcher
                 var connection = Child(result, "connection");
                 var selected = Child(connection, "selected_profile");
                 string lastFailure = Text(startup, "gateway_error_message", "");
-                if (selected == null) { ConnectionValue.Text = "Добавить подключение"; ConnectionDetail.Text = "Вставь ссылку от своего Proxy или купи ниже"; ProxyPrice.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.55, TimeSpan.FromSeconds(1.6)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } }); }
+                if (selected == null) { ConnectionValue.Text = "Добавить подключение"; ConnectionDetail.Text = "Вставь свою ссылку или купи Proxy в магазине"; ShopPrice.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.55, TimeSpan.FromSeconds(1.6)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } }); }
                 else
                 {
                     string protocol = Text(selected, "protocol", ""); protocol = protocol == "hysteria2" ? "Hysteria2" : protocol.ToUpperInvariant();
@@ -800,7 +887,7 @@ namespace WindowsClaude.Launcher
                     ConnectionDetail.Text = protocol + ", " + (Flag(selected, "needs_correction") ? "нужно исправить адрес" : Flag(selected, "needs_credentials") ? "нужно ввести пароль заново" : Flag(connection, "verified") ? "подключено и проверено" : lastFailure.Length > 0 ? "последний запуск не удался" : "проверится при запуске")
                         + Environment.NewLine + (Text(selected, "protocol", "") == "hysteria2" ? "TCP и UDP. Интернет: только IPv4." : "Только TCP. Интернет: только IPv4.");
                     ConnectionDetail.ToolTip = (lastFailure.Length > 0 && !Flag(connection, "verified") ? lastFailure + Environment.NewLine : "") + "Внешний IPv6 недоступен. Локальная сеть Windows сохраняет IPv6. Для программ с UDP выбери Hysteria2.";
-                    ProxyPrice.BeginAnimation(OpacityProperty, null); ProxyPrice.Opacity = 1;
+                    ShopPrice.BeginAnimation(OpacityProperty, null); ShopPrice.Opacity = 1;
                 }
             }
             else
@@ -996,15 +1083,13 @@ namespace WindowsClaude.Launcher
 
         static string FormatGiB(int mib) { return ((decimal)mib / 1024).ToString("0.######", CultureInfo.CurrentCulture); }
 
-        // ---------- Offers: Proxy and Claude Pro are bought in the Telegram bot; until the bot exists the link leads to the seller ----------
-        const string ContactUrl = "https://t.me/Daniil_Simples";
-        
-        void OnBuyProxy(object sender, RoutedEventArgs e) { OpenContact("Хочу купить Proxy за 900 ₽"); }
-        void OnClaude(object sender, RoutedEventArgs e) { OpenContact("Хочу купить Claude Pro за 2 100 ₽"); }
-        // t.me opens the chat with the message already typed in; a bot takes the same idea as ?start=<code>.
+        // ---------- Offers: the shop page and its bot link are in ShopPage.cs; until the bot exists the link leads to the seller ----------
+        const string ContactUrl = "https://t.me/benbadben";
+
         // Every 5 seconds the shop group lifts by a pixel or two, barely there, so it only seems to have moved; it never grows, because the page clips at its edge.
         void StartShopNudge()
         {
+            var refresh = RefreshShopAsync();
             var scale = new ScaleTransform(1, 1); var lift = new TranslateTransform();
             var group = new TransformGroup(); group.Children.Add(scale); group.Children.Add(lift); ShopGroup.RenderTransform = group;
             var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
@@ -1057,7 +1142,7 @@ namespace WindowsClaude.Launcher
             if (App.UpdateProbePending || checkingUpdate || closing || updating) return;
             checkingUpdate = true; ShowUpdateOffer();
             UpdateStatusTitle.Text = "Проверяем обновления";
-            UpdateStatusText.Text = "Проверяем наличие новой версии…";
+            UpdateStatusText.Text = "Ищем новую версию…";
             UpdateCaption.Text = "Проверяем наличие новой версии";
             try
             {
@@ -1067,31 +1152,41 @@ namespace WindowsClaude.Launcher
                 if (updateOffer == null) { try { updateOffer = AppUpdate.SavedOffer(Bridge.Root); } catch (Exception) { } }
                 UpdateStatusTitle.Text = result.Title;
                 UpdateCaption.Text = updateOffer == null || updateOffer.Repair ? result.Title : "Доступна версия " + updateOffer.Id;
-                if (updateOffer != null && updateOffer.Offline) UpdateStatusText.Text += " Сохранённые файлы можно восстановить кнопкой «Обновить».";
+                if (updateOffer != null && updateOffer.Offline) UpdateStatusText.Text += " Файлы можно восстановить кнопкой «Обновить».";
             }
             catch (Exception)
             {
                 UpdateStatusTitle.Text = "Не удалось проверить";
-                UpdateStatusText.Text = "Не удалось проверить обновления. Проверь интернет и повтори попытку.";
+                UpdateStatusText.Text = "Нет связи с сервером. Проверь интернет и повтори.";
                 UpdateCaption.Text = "Не удалось проверить обновления";
                 try { updateOffer = AppUpdate.SavedOffer(Bridge.Root); } catch (Exception) { updateOffer = null; }
                 if (updateOffer != null)
                 {
-                    UpdateStatusText.Text = "Нет связи с сервером. Кнопка «Обновить» восстановит файлы из сохранённой копии.";
+                    UpdateStatusText.Text = "Нет связи. «Обновить» восстановит файлы из сохранённой копии.";
                     UpdateCaption.Text = "Можно восстановить файлы";
                 }
             }
             finally { checkingUpdate = false; ShowUpdateOffer(); }
         }
 
+        void SetStyle(System.Windows.Controls.Button button, string key) { var style = (Style)FindResource(key); if (button.Style != style) button.Style = style; }
+
         void ShowUpdateOffer()
         {
             bool offered = updateOffer != null;
             Show(UpdatePill, offered && !updating && !updateOffer.Repair);
-            Show(UpdateProgress, updating);
+            Show(UpdateProgress, updating || checkingUpdate);
+            if (!updating) UpdateProgress.IsIndeterminate = checkingUpdate;
             CheckUpdatesButton.IsEnabled = !App.UpdateProbePending && !checkingUpdate && !busy && !updating && !updateHandedOff;
+            // No pale inactive buttons: while checking nothing is offered, while updating only the text action "Отменить" remains.
+            bool idle = !updating && !checkingUpdate && !updateHandedOff;
+            Show(CheckUpdatesButton, idle); Show(InstallUpdateButton, updating || (idle && offered));
+            // Alone, "Проверить" is the main button; beside "Обновить" it is the quiet one.
+            SetStyle(CheckUpdatesButton, offered ? "SoftPill" : "Pill"); Grid.SetColumnSpan(CheckUpdatesButton, offered ? 1 : 2); CheckUpdatesButton.Margin = new Thickness(0, 0, offered ? 5 : 0, 0);
+            SetStyle(InstallUpdateButton, updating ? "TextAction" : "Pill"); Grid.SetColumn(InstallUpdateButton, updating ? 0 : 1); Grid.SetColumnSpan(InstallUpdateButton, updating ? 2 : 1);
+            InstallUpdateButton.HorizontalAlignment = updating ? HorizontalAlignment.Center : HorizontalAlignment.Stretch; InstallUpdateButton.Margin = new Thickness(updating ? 0 : 5, 0, 0, 0);
             // At the latest version the same action only re-checks and repairs files; say so instead of offering an "update".
-            InstallUpdateButton.Content = updating ? "Отменить" : offered && updateOffer.Repair ? "Восстановить файлы" : "Обновить";
+            InstallUpdateButton.Content = updating ? "Отменить" : offered && updateOffer.Repair ? "Восстановить" : "Обновить";
             InstallUpdateButton.IsEnabled = !App.UpdateProbePending && !checkingUpdate && !updateHandedOff && (updating || (offered && !busy && !runtimeActive && !outcomeUnknown));
             // The badge says the state before any text is read: working, new version, trouble, or up to date.
             string said = UpdateStatusTitle.Text + " " + UpdateStatusText.Text;
@@ -1122,7 +1217,7 @@ namespace WindowsClaude.Launcher
                 // The line under the title explains the stage instead of repeating it.
                 UpdateStatusText.Text = (phase == "downloading" ? "Скачиваем только изменённые файлы." : phase == "assembling" ? "Собираем новые файлы из скачанных частей." :
                     phase == "prepared" || phase == "checking" ? "Проверяем файлы перед установкой." : "Сверяем установленные файлы с новой версией.")
-                    + " Программа пока не изменена, можно отменить.";
+                    + " Программа не изменена, можно отменить.";
             });
         }
 
@@ -1138,7 +1233,7 @@ namespace WindowsClaude.Launcher
             StatusText.Text = "Обновляем Pocket Windows";
             NextStepText.Text = "На время установки панель закроется и откроется сама.";
             UpdateStatusTitle.Text = "Готовим обновление";
-            UpdateStatusText.Text = "Сверяем установленные файлы с новой версией. Программа пока не изменена, можно отменить.";
+            UpdateStatusText.Text = "Сверяем файлы с новой версией. Программа не изменена, можно отменить.";
             UpdatePercent.Text = "0%"; Show(UpdatePercent, true);
             UpdateProgress.IsIndeterminate = false; UpdateProgress.Value = 0;
             AppUpdate.Package package = null;
@@ -1162,7 +1257,7 @@ namespace WindowsClaude.Launcher
                 updateHandedOff = true; ShowUpdateOffer();
                 // Say it before the window disappears, so closing reads as a step of the update and not as a crash.
                 UpdateStatusTitle.Text = "Устанавливаем обновление"; Show(UpdatePercent, false);
-                UpdateStatusText.Text = "Панель сейчас закроется и откроется сама через минуту или две. Открывать её заново не нужно.";
+                UpdateStatusText.Text = "Панель закроется и откроется сама через минуту или две.";
                 StatusText.Text = "Устанавливаем обновление"; NextStepText.Text = "Панель откроется сама, когда установка закончится.";
                 await Task.Delay(2500);
                 Close();
@@ -1170,7 +1265,7 @@ namespace WindowsClaude.Launcher
             catch (OperationCanceledException)
             {
                 UpdateStatusTitle.Text = "Обновление отменено"; UpdateCaption.Text = "Загрузка отменена";
-                UpdateStatusText.Text = "Программа не изменилась. Проверенные части сохранены: повторная загрузка продолжится из кэша.";
+                UpdateStatusText.Text = "Программа не изменилась. Загруженное сохранено: повтор продолжит с этого места.";
             }
             catch (Exception error)
             {

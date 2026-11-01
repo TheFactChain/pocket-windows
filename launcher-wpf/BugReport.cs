@@ -31,6 +31,24 @@ internal static class BugReport
 
     internal static void ClearDraft(string root) { try { File.Delete(Draft(root)); } catch (Exception) { } }
 
+    // The Telegram contact is remembered between reports; the draft is deleted after every send, so it has its own file.
+    static string ContactFile(string root) { return Path.Combine(root, "logs", "reports", "contact.txt"); }
+
+    internal static string LoadContact(string root)
+    {
+        try { string text = File.ReadAllText(ContactFile(root), Encoding.UTF8).Trim(); return text.Length > 200 ? text.Substring(0, 200) : text; }
+        catch (Exception) { return ""; }
+    }
+
+    internal static void SaveContact(string root, string contact)
+    {
+        try { Directory.CreateDirectory(Path.GetDirectoryName(ContactFile(root))); File.WriteAllText(ContactFile(root), (contact ?? "").Trim(), new UTF8Encoding(false)); }
+        catch (Exception) { }  // a lost contact is retyped, never an error while typing
+    }
+
+    // Snapshots pasted from the clipboard are copies kept only until their report is sent.
+    internal static void ClearShots(string root) { try { Directory.Delete(Path.Combine(root, "logs", "reports", "shots"), true); } catch (Exception) { } }
+
     internal static string NewId() { return Guid.NewGuid().ToString("N"); }
 
     // Without Python only the description, the shared history and launcher logs go in; the reason is stated inside.

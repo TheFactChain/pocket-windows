@@ -27,7 +27,7 @@ class LauncherLifecycleTests(unittest.TestCase):
                 for item in list(group):
                     if item.tag == '{' + ns + '}PackageReference' or item.tag == '{' + ns + '}ApplicationManifest':
                         group.remove(item)
-                    elif item.tag in ('{' + ns + '}Compile', '{' + ns + '}Page', '{' + ns + '}Resource'):
+                    elif item.tag in ('{' + ns + '}Compile', '{' + ns + '}Page', '{' + ns + '}Resource', '{' + ns + '}EmbeddedResource'):
                         original = item.attrib['Include']
                         if original in ('Bridge.cs', 'App.xaml.cs'):
                             group.remove(item)

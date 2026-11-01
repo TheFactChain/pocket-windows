@@ -28,6 +28,19 @@ class LauncherSharedSourcesTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
 
 
+    def test_shop_catalog(self):
+        compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with tempfile.TemporaryDirectory(prefix='launcher-shop-') as temporary:
+            executable = Path(temporary) / 'ShopCatalogRegression.exe'
+            build = subprocess.run([str(compiler), '/nologo', '/target:exe', '/platform:x64', '/main:ShopCatalogRegression',
+                                    '/reference:System.Web.Extensions.dll', '/out:' + str(executable),
+                                    '/resource:' + str(ROOT / 'launcher-wpf/shop-catalog.json') + ',shop-catalog.json',
+                                    str(ROOT / 'launcher-wpf/Shop.cs'), str(ROOT / 'tests/ShopCatalogRegression.cs')],
+                                   capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(build.returncode, 0, (build.stdout + build.stderr).decode(errors='replace'))
+            result = subprocess.run([str(executable), temporary], capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
+
     def test_hidden_panel_policy_and_tray_promotion(self):
         compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         with tempfile.TemporaryDirectory(prefix='launcher-tray-') as temporary:
