@@ -112,6 +112,7 @@ namespace WindowsClaude.Launcher
             {
                 var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
                 if (chrome != null) chrome.ResizeBorderThickness = new Thickness(0);
+                RoundWindowCorners();
                 Rise(LaunchCard, 0); Rise(HomePage, 90);
                 if (App.UpdateProbePending)
                 {
@@ -879,7 +880,7 @@ namespace WindowsClaude.Launcher
                 var connection = Child(result, "connection");
                 var selected = Child(connection, "selected_profile");
                 string lastFailure = Text(startup, "gateway_error_message", "");
-                if (selected == null) { ConnectionValue.Text = "Добавить подключение"; ConnectionDetail.Text = "Вставь свою ссылку или купи Proxy в магазине"; ShopPrice.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.55, TimeSpan.FromSeconds(1.6)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } }); }
+                if (selected == null) { ConnectionValue.Text = "Добавить подключение"; ConnectionDetail.Text = "Вставь свою ссылку или купи Proxy в магазине"; }
                 else
                 {
                     string protocol = Text(selected, "protocol", ""); protocol = protocol == "hysteria2" ? "Hysteria2" : protocol.ToUpperInvariant();
@@ -887,7 +888,6 @@ namespace WindowsClaude.Launcher
                     ConnectionDetail.Text = protocol + ", " + (Flag(selected, "needs_correction") ? "нужно исправить адрес" : Flag(selected, "needs_credentials") ? "нужно ввести пароль заново" : Flag(connection, "verified") ? "подключено и проверено" : lastFailure.Length > 0 ? "последний запуск не удался" : "проверится при запуске")
                         + Environment.NewLine + (Text(selected, "protocol", "") == "hysteria2" ? "TCP и UDP. Интернет: только IPv4." : "Только TCP. Интернет: только IPv4.");
                     ConnectionDetail.ToolTip = (lastFailure.Length > 0 && !Flag(connection, "verified") ? lastFailure + Environment.NewLine : "") + "Внешний IPv6 недоступен. Локальная сеть Windows сохраняет IPv6. Для программ с UDP выбери Hysteria2.";
-                    ShopPrice.BeginAnimation(OpacityProperty, null); ShopPrice.Opacity = 1;
                 }
             }
             else
@@ -1086,23 +1086,25 @@ namespace WindowsClaude.Launcher
         // ---------- Offers: the shop page and its bot link are in ShopPage.cs; until the bot exists the link leads to the seller ----------
         const string ContactUrl = "https://t.me/benbadben";
 
-        // Every 5 seconds the shop group lifts by a pixel or two, barely there, so it only seems to have moved; it never grows, because the page clips at its edge.
+        // A window without a resize frame comes out square on Windows 11 unless the corners are asked for explicitly (DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND).
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        void RoundWindowCorners()
+        {
+            try
+            {
+                var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                int round = 2;
+                if (handle != IntPtr.Zero) DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
+            }
+            catch (Exception) { }  // before Windows 11 the call is absent and the corners stay as the system draws them
+        }
+
+        // The shop card is calm: no animation, it only refreshes the catalog in the background.
         void StartShopNudge()
         {
             var refresh = RefreshShopAsync();
-            var scale = new ScaleTransform(1, 1); var lift = new TranslateTransform();
-            var group = new TransformGroup(); group.Children.Add(scale); group.Children.Add(lift); ShopGroup.RenderTransform = group;
-            var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-            timer.Tick += delegate
-            {
-                if (!ShopGroup.IsVisible || ShopGroup.IsMouseOver || SheetHost.Visibility == Visibility.Visible) return;
-                var up = new DoubleAnimationUsingKeyFrames();
-                up.KeyFrames.Add(new EasingDoubleKeyFrame(-1.5, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(700)), ease));
-                up.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1500)), ease));
-                lift.BeginAnimation(TranslateTransform.YProperty, up);
-            };
-            timer.Start();
         }
         // ---------- Updates from GitHub Releases ----------
         AppUpdate.Offer updateOffer;

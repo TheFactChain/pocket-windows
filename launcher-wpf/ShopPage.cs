@@ -28,8 +28,6 @@ namespace WindowsClaude.Launcher
         void ApplyCatalog()
         {
             if (shopItems == null || shopItems.Count == 0) return;
-            decimal cheapest =shopItems.Min(item => item.Price);
-            ShopFrom.Text = (shopItems.Count > 1 ? "от " : "") + Shop.Money(cheapest);
             var proxy = FindOffer("proxy");
             if (proxy != null) BuyPriceText.Text = proxy.PriceText;
             RenderShop();

@@ -152,6 +152,18 @@ internal static class LauncherLifecycleRegression
                 var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(shot));
                 using (var file = System.IO.File.Create(layoutPng)) encoder.Save(file);
             }
+            Call(window, "Navigate", AppPage.Home);
+            settingsRoot.Measure(new Size(744, 418)); settingsRoot.Arrange(new Rect(0, 0, 744, 418)); settingsRoot.UpdateLayout();
+            var homePane = (FrameworkElement)Field(window, "HomePage");
+            double previousHomeBottom = 0;
+            foreach (string name in new[] { "ConnectionRow", "SettingsRow", "ChecksRow", "ShopCard", "SupportRow", "UpdateRow" })
+            {
+                var row = (FrameworkElement)Field(window, name);
+                var bounds = row.TransformToAncestor(homePane).TransformBounds(new Rect(row.RenderSize));
+                Assert(bounds.Width > 0 && bounds.Height > 0 && bounds.Top >= previousHomeBottom - 1 && bounds.Bottom <= homePane.ActualHeight + 1 && bounds.Left >= -1 && bounds.Right <= homePane.ActualWidth + 1,
+                    "Home rows fit in 744x418 without clipping or overlap, in the requested order: " + name);
+                previousHomeBottom = bounds.Bottom;
+            }
             window.Hide();
             window = Window();
             Call(window, "LoadProfileView", new Dictionary<string, object> {
@@ -257,9 +269,10 @@ internal static class LauncherLifecycleRegression
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
             var shopWindow = Window();
             Assert(((StackPanel)Field(shopWindow, "ShopList")).Children.OfType<Button>().Count() == 4, "The shop page lists the four built-in offers");
-            Assert(((TextBlock)Field(shopWindow, "ShopFrom")).Text == "от 550\u00a0₽", "The home card shows the lowest price");
+            Assert(!((TextBlock)Field(shopWindow, "ShopFrom")).Text.Contains("₽"), "The home card names no price: it invites to the shop instead");
+            Assert(((Button)Field(shopWindow, "UpdateRow")).Parent == ((Button)Field(shopWindow, "SupportRow")).Parent, "Support and updates share one bottom group");
             Assert(((Button)Field(shopWindow, "SupportRow")).IsVisible || ((Button)Field(shopWindow, "SupportRow")).Visibility == Visibility.Visible, "The home page has the technical support row next to the shop card");
-            Assert(((TextBlock)Field(shopWindow, "ShopCaption")).Text == "Подписки и подключение", "The shop card names no product: the home page shows only the shop and the support");
+            Assert(((TextBlock)Field(shopWindow, "ShopCaption")).Text == "ChatGPT, Claude и Proxy, оплата в Telegram", "The shop card names the services without prices");
             Assert(typeof(MainWindow).GetField("ProxyRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null && typeof(MainWindow).GetField("ClaudeRow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) == null, "Proxy and Claude Pro rows left the home page");
             Call(shopWindow, "Navigate", AppPage.Shop);
             Assert((AppPage)Field(shopWindow, "currentPage") == AppPage.Shop && ((UIElement)Field(shopWindow, "ShopPane")).Visibility == Visibility.Visible, "The shop opens as a page like the settings");
