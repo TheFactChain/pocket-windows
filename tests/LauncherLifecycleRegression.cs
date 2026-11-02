@@ -411,7 +411,12 @@ internal static class LauncherLifecycleRegression
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.1", Repair = true });
             Call(window, "ShowUpdateOffer");
             Assert(((Border)Field(window, "UpdatePill")).Visibility == Visibility.Collapsed && ((Button)Field(window, "InstallUpdateButton")).Visibility == Visibility.Visible, "Current-version repair is available without a new-version notification");
-            Assert(Buttons((DependencyObject)Field(window, "UpdatesPane")).Count == 2 && ((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Восстановить", "At the latest version the action is named repair, not update");
+            // The pane holds the two update buttons plus the "Что нового" link of the version card.
+            Assert(Buttons((DependencyObject)Field(window, "UpdatesPane")).Count == 3 && ((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Восстановить", "At the latest version the action is named repair, not update");
+            Call(window, "OnReleaseNotes", null, null);
+            Assert(((UIElement)Field(window, "NotesSheet")).Visibility == Visibility.Visible && ((TextBlock)Field(window, "NotesCounter")).Text.StartsWith("1 из ") && !((Button)Field(window, "NotesNewer")).IsEnabled, "The release notes open at the newest version of the history");
+            Call(window, "OnNotesOlder", null, null);
+            Assert(((TextBlock)Field(window, "NotesCounter")).Text.StartsWith("2 из ") && ((Button)Field(window, "NotesNewer")).IsEnabled, "Older steps through the history");
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
             Assert(((Button)Field(window, "InstallUpdateButton")).Content.ToString() == "Обновить", "A newer release is offered as an update");
             // No pale inactive button: Check is the one main button without an offer, nothing at all while checking.

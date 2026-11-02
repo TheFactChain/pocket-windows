@@ -52,6 +52,9 @@
     <Compile Include="Shop.cs" />
     <Compile Include="ShopPage.cs"><DependentUpon>MainWindow.xaml</DependentUpon></Compile>
     <EmbeddedResource Include="shop-catalog.json" LogicalName="shop-catalog.json" />
+    <Compile Include="ReleaseNotes.cs" />
+    <Compile Include="ReleaseNotesPage.cs"><DependentUpon>MainWindow.xaml</DependentUpon></Compile>
+    <EmbeddedResource Include="release-notes.json" LogicalName="release-notes.json" />
     <Compile Include="..\ui\ReleaseInfo.cs" Link="Shared\ReleaseInfo.cs" />
     <Compile Include="..\ui\PortableEntry.cs" Link="Shared\PortableEntry.cs" />
     <Resource Include="..\ui\AppIcon.ico" Link="AppIcon.ico" />

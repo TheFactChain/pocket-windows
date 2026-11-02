@@ -292,6 +292,7 @@
                         <DockPanel x:Name="UpdatesPane" Visibility="Collapsed">
                             <Border DockPanel.Dock="Top" Style="{StaticResource GroupBox}" Padding="14,10" Margin="0,0,0,8">
                                 <DockPanel>
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource TextAction}" Content="Что нового" FontSize="14.5" Click="OnReleaseNotes" VerticalAlignment="Center" Margin="0,0,-7,0" />
                                     <Border Width="32" Height="32" CornerRadius="10" Background="#E9F2FD" Margin="0,0,12,0"><ui:SymbolIcon Symbol="ArrowDownload24" FontSize="18" Foreground="#3390EC" /></Border>
                                     <StackPanel VerticalAlignment="Center">
                                         <TextBlock Text="Pocket Windows" Style="{StaticResource RowText}" FontWeight="SemiBold" />
@@ -574,6 +575,30 @@
                                     <TextBlock x:Name="FilesLimits" Style="{StaticResource Caption}" Margin="0,8,0,0" Text="Файлы с жёсткими ссылками и ссылки на папки недоступны." />
                                 </StackPanel>
                             </Border>
+                        </StackPanel>
+
+                        <!-- What each version added and how it works: one version at a time, Новее and Старее step through the history -->
+                        <StackPanel x:Name="NotesSheet" Visibility="Collapsed">
+                            <Border Style="{StaticResource GroupBox}" Padding="16,8" Margin="0,0,0,4">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border x:Name="NotesBadge" DockPanel.Dock="Right" CornerRadius="12" Padding="11,3" Background="#E9F2FD" VerticalAlignment="Center">
+                                            <TextBlock x:Name="NotesBadgeText" FontSize="12.5" FontWeight="SemiBold" Foreground="#2A7BD0" />
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="NotesVersion" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}" />
+                                            <TextBlock x:Name="NotesDate" Style="{StaticResource Caption}" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <StackPanel x:Name="NotesItems" MinHeight="216" />
+                                </StackPanel>
+                            </Border>
+                            <Grid Height="32">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <Button x:Name="NotesNewer" Grid.Column="0" HorizontalAlignment="Left" Style="{StaticResource TextAction}" Content="Новее" FontSize="14.5" Click="OnNotesNewer" Margin="-7,0,0,0" />
+                                <TextBlock x:Name="NotesCounter" Grid.Column="1" Style="{StaticResource Caption}" VerticalAlignment="Center" />
+                                <Button x:Name="NotesOlder" Grid.Column="2" HorizontalAlignment="Right" Style="{StaticResource TextAction}" Content="Старее" FontSize="14.5" Click="OnNotesOlder" Margin="0,0,-7,0" />
+                            </Grid>
                         </StackPanel>
 
                         <!-- Keys -->

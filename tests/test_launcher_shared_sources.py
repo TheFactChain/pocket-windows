@@ -54,6 +54,19 @@ class LauncherSharedSourcesTests(unittest.TestCase):
             result = subprocess.run([str(executable), temporary], capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
 
+    def test_release_notes(self):
+        compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with tempfile.TemporaryDirectory(prefix='launcher-notes-') as temporary:
+            executable = Path(temporary) / 'ReleaseNotesRegression.exe'
+            build = subprocess.run([str(compiler), '/nologo', '/target:exe', '/platform:x64', '/main:ReleaseNotesRegression',
+                                    '/reference:System.Web.Extensions.dll', '/out:' + str(executable),
+                                    '/resource:' + str(ROOT / 'launcher-wpf/release-notes.json') + ',release-notes.json',
+                                    str(ROOT / 'launcher-wpf/ReleaseNotes.cs'), str(ROOT / 'tests/ReleaseNotesRegression.cs')],
+                                   capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(build.returncode, 0, (build.stdout + build.stderr).decode(errors='replace'))
+            result = subprocess.run([str(executable)], capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
+
     def test_hidden_panel_policy_and_tray_promotion(self):
         compiler = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         with tempfile.TemporaryDirectory(prefix='launcher-tray-') as temporary:
