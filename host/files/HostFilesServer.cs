@@ -19,7 +19,12 @@ internal sealed class HostFilesServer : IDisposable
     sealed class LoopbackServer : SMBServer
     {
         internal LoopbackServer(SMBShareCollection shares,GSSProvider authentication) : base(shares,authentication) { }
-        internal void Listen(int port) { Start(IPAddress.Loopback,SMBTransportType.DirectTCPTransport,port,false,true,true,null); }
+        internal void Listen(int port)
+        {
+            try { Start(IPAddress.Loopback,SMBTransportType.DirectTCPTransport,port,false,true,true,null); }
+            // SMBLibrary sets its listening flag before Bind; a failed attempt must reset it.
+            catch(SocketException) { Stop();throw; }
+        }
     }
     sealed class RecoveryOutput
     {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -9,6 +10,9 @@ using System.Text;
 using System.Web.Script.Serialization;
 using SMBLibrary;
 using SMBLibrary.Client;
+using SMBLibrary.Server;
+using SMBLibrary.Authentication.GSSAPI;
+using SMBLibrary.Authentication.NTLM;
 
 internal static class HostFilesServerRegression
 {
@@ -56,6 +60,30 @@ internal static class HostFilesServerRegression
     {
         var client=new Client();try { Assert(client.Open(port),"Loopback transport must connect");Assert(client.Login("",username,password)!=NTStatus.STATUS_SUCCESS,"Invalid/guest authentication must fail"); } finally {client.Disconnect();}
     }
+    static void RetryListenerAfterBindFailure()
+    {
+        var type=typeof(HostFilesServer).GetNestedType("LoopbackServer",BindingFlags.NonPublic);
+        var authentication=new GSSProvider(new IndependentNTLMAuthenticationProvider(name=>null));
+        var server=(SMBServer)Activator.CreateInstance(type,BindingFlags.Instance|BindingFlags.NonPublic,null,
+            new object[]{new SMBShareCollection(),authentication},null);
+        var listen=type.GetMethod("Listen",BindingFlags.Instance|BindingFlags.NonPublic);
+        var occupied=new TcpListener(IPAddress.Loopback,0);occupied.Server.ExclusiveAddressUse=true;occupied.Start();
+        try
+        {
+            bool failed=false;
+            try{listen.Invoke(server,new object[]{((IPEndPoint)occupied.LocalEndpoint).Port});}
+            catch(TargetInvocationException error)
+            {var socket=error.InnerException as SocketException;if(socket==null)throw;failed=true;}
+            Assert(failed,"Owned occupied port must reject the first listen");
+            listen.Invoke(server,new object[]{0});
+            var listener=(Socket)typeof(SMBServer).GetField("m_listenerSocket",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(server);
+            Assert(listener.IsBound,"Retry after failed bind must actually listen");
+            var client=new Client();try{Assert(client.Open(((IPEndPoint)listener.LocalEndPoint).Port),"Retried listener must negotiate SMB");}
+            finally{client.Disconnect();}
+        }
+        finally{occupied.Stop();server.Stop();}
+        Console.WriteLine("PASS: failed loopback bind does not poison the next listen or SMB negotiation.");
+    }
     static void Files(int port,string directory)
     {
         var client=new Client();try
@@ -98,6 +126,7 @@ internal static class HostFilesServerRegression
             string directory=Path.Combine(args[0],"server-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(directory);
             if(args.Length>1&&args[1]=="--ads-only")
             {using(var server=HostFilesServer.Start(Input(directory)))Streams(server.Port,directory);return 0;}
+            RetryListenerAfterBindFailure();
             string outside=Path.Combine(Path.GetDirectoryName(directory),"outside.txt");File.WriteAllText(outside,"unchanged");
             Reject("{}");Reject(Input(directory).Replace("\"schema\":1","\"schema\":true"));
             Reject(Input(directory).Replace("\"PC_TEST\"","\"../escape\""));
