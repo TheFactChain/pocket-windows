@@ -427,7 +427,7 @@ internal static class LauncherLifecycleRegression
             Set(window, "checkingUpdate", false);
             Set(window, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.2" }); Call(window, "ShowUpdateOffer");
             var shopWindow = Window();
-            Assert(((StackPanel)Field(shopWindow, "ShopList")).Children.OfType<Button>().Count() == 4, "The shop page lists the four built-in offers");
+            Assert(((StackPanel)Field(shopWindow, "ShopList")).Children.OfType<Button>().Count() == 5, "The shop page lists the five built-in offers");
             var shopCard = (Button)Field(shopWindow, "ShopCard");
             Assert(!((DockPanel)shopCard.Content).Children.Cast<UIElement>().Any(child => DockPanel.GetDock(child) == Dock.Right), "The shop row has no extra badge on the right");
             Assert(((Button)Field(shopWindow, "UpdateRow")).Parent == ((Button)Field(shopWindow, "SupportRow")).Parent, "Support and updates share one bottom group");

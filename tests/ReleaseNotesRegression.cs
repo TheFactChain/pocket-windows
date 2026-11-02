@@ -9,14 +9,14 @@ internal static class ReleaseNotesRegression
     static int Main(string[] args)
     {
         var notes = ReleaseNotes.BuiltIn();
-        Assert(notes.Count >= 17, "the history has every published release");
-        Assert(notes[0].Id == "2026.11.02.3" && notes[0].Date == new DateTime(2026, 11, 2), "the newest release is first");
+        Assert(notes.Count >= 18, "the history has every published release");
+        Assert(notes[0].Id == "2026.11.02.4" && notes[0].Date == new DateTime(2026, 11, 2), "the newest release is first");
         for (int index = 1; index < notes.Count; index++)
             Assert(String.CompareOrdinal(notes[index - 1].Id, notes[index].Id) > 0 && notes[index - 1].Date >= notes[index].Date, "newest first at " + notes[index].Id);
         Assert(notes.All(note => note.Items.Count >= 1 && note.Items.Count <= 4 && note.Items.All(item => item[0].Length > 0 && item[1].Length > 0)), "every release has up to four complete items");
         Assert(notes.All(note => note.Items.All(item => !(item[0] + item[1]).Contains("—") && !(item[0] + item[1]).Contains("–") && !(item[0] + item[1]).Contains("·"))), "no dashes or middle dots in the texts");
         Assert(notes[0].DateText == "2 ноября 2026", "the date reads in Russian");
-        Assert(ReleaseNotes.IndexOf(notes, "2026.11.01.4") == 1 && ReleaseNotes.IndexOf(notes, null) == 0 && ReleaseNotes.IndexOf(notes, "dev") == 0, "the list opens at the installed version");
+        Assert(ReleaseNotes.IndexOf(notes, "2026.11.01.4") == 2 && ReleaseNotes.IndexOf(notes, null) == 0 && ReleaseNotes.IndexOf(notes, "dev") == 0, "the list opens at the installed version");
 
         string mixed = "{\"releases\":[{\"id\":\"2026.01.02.1\",\"date\":\"2026-01-02\",\"items\":[{\"title\":\"A\\u0007B\",\"text\":\"t\"},{\"title\":\"\",\"text\":\"x\"},5]},"
             + "{\"id\":\"bad\",\"date\":\"2026-01-02\",\"items\":[{\"title\":\"A\"}]},{\"id\":\"2026.01.01.1\",\"date\":\"nope\",\"items\":[{\"title\":\"A\"}]},"

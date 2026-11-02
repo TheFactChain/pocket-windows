@@ -11,11 +11,12 @@ internal static class ShopCatalogRegression
     static int Main(string[] args)
     {
         var builtIn = Shop.BuiltIn();
-        Assert(builtIn != null && builtIn.Count == 4, "the built-in copy has the four offers of the shop");
+        Assert(builtIn != null && builtIn.Count == 5, "the built-in copy has the five offers of the shop");
         Assert(builtIn[0].Id == "chatgpt-plus" && builtIn[0].Price == 2000 && builtIn[0].PriceText == "2\u00a0000\u00a0₽", "ChatGPT Plus 2 000 with non-breaking spaces");
         Assert(builtIn[1].Id == "chatgpt-go" && builtIn[1].Price == 550 && builtIn[1].PriceText == "550\u00a0₽", "ChatGPT Go 550");
         Assert(builtIn[2].Id == "claude-pro" && builtIn[2].Price == 2000 && builtIn[2].Icon == "claude", "Claude Pro 2 000 with its own mark");
         Assert(builtIn[3].Id == "proxy" && builtIn[3].Price == 900 && builtIn[3].PriceText == "900\u00a0₽" && builtIn[3].Description == "Личный, настроен, с поддержкой", "Proxy 900");
+        Assert(builtIn[4].Id == "windows-11-pro" && builtIn[4].Price == 150 && builtIn[4].PriceText == "150 ₽", "Windows 11 Pro key 150");
 
         // One bad entry is skipped, the rest stays; nothing usable means no catalog at all.
         string mixed = "{\"products\":[{\"id\":\"ok\",\"title\":\"Товар\",\"price_rub\":500,\"delivery\":\"1 месяц\",\"color\":\"#112233\",\"description\":\"Описание\"},"
@@ -44,10 +45,10 @@ internal static class ShopCatalogRegression
 
         // Cache: absent or broken falls back to the built-in copy; a good one wins.
         string root = args[0];
-        Assert(Shop.Load(root).Count == 4, "no cache: built-in");
+        Assert(Shop.Load(root).Count == 5, "no cache: built-in");
         Directory.CreateDirectory(Path.Combine(root, "state"));
         File.WriteAllText(Shop.CachePath(root), "{broken");
-        Assert(Shop.Load(root).Count == 4 && Shop.Load(root)[0].Id == "chatgpt-plus", "broken cache: built-in");
+        Assert(Shop.Load(root).Count == 5 && Shop.Load(root)[0].Id == "chatgpt-plus", "broken cache: built-in");
         File.WriteAllText(Shop.CachePath(root), mixed);
         Assert(Shop.Load(root).Count == 2 && Shop.Load(root)[0].Id == "ok", "good cache is used");
         File.WriteAllBytes(Shop.CachePath(root), new byte[70000]);
