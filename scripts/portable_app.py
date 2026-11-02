@@ -446,10 +446,10 @@ def preflight(root, host=None, *, full=True):
 
     def check(name, passed, detail):
         title, _, action, label = CHECK_INFO[name]
-        if not passed:
-            detail = f'{detail} {tip(name)}'.rstrip()
         checks[name] = {'passed': bool(passed), 'detail': detail, 'title': title,
                         'action': action, 'action_label': label}
+        if not passed:
+            checks[name]['advice'] = tip(name)
 
     passed_x64 = (host['windows'] and host['x64'] and host.get('windows_11') is not False
                   and host.get('build', MIN_WINDOWS_BUILD) >= MIN_WINDOWS_BUILD)
@@ -588,11 +588,14 @@ def preflight(root, host=None, *, full=True):
               'Исправь адрес сохранённого подключения в разделе «Подключения».' if selected and selected.get('needs_correction') else
               'Пароль выбранного подключения недоступен. Открой раздел «Подключения» и введи его заново.'
               if selected and selected['needs_credentials'] else 'Выбрано' if selected else
-              'Добавь подключение, чтобы запустить Windows.')
+              tip('connection'))
         if selected is None:
             checks['connection'].update(setup_required=True, action_label='Добавить подключение')
+        elif not checks['connection']['passed']:
+            checks['connection']['advice'] = checks['connection']['detail']
     except (OSError, ValueError, RuntimeError):
         check('connection', False, 'Не удалось прочитать подключение. Открой раздел «Подключения» и проверь сохранённый профиль.')
+        checks['connection']['advice'] = checks['connection']['detail']
     network_verified = False
     display_state = {'status': 'not_running'}
     if guests:
@@ -632,6 +635,7 @@ def preflight(root, host=None, *, full=True):
     force_stop = runtime.force_stop_offer(root, guests) if host['windows'] else None
     ok = all(item['passed'] for item in checks.values())
     blockers = [{'code': name, 'title': item['title'] if name == 'whpx' else CHECK_INFO[name][1], 'detail': item['detail'],
+                 'advice': item.get('advice', ''),
                  'action': item['action'], 'action_label': item['action_label'],
                  'setup_required': item.get('setup_required', False)}
                 for name, item in checks.items() if not item['passed']]

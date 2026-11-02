@@ -14,6 +14,9 @@ internal static class LauncherSharedSourceRegression
         {
             var unavailable = Bridge.RunAsync(args[0], "test-profile", new { password = "C9-PAYLOAD-SECRET" }).GetAwaiter().GetResult();
             string actionId = Convert.ToString(unavailable["action_id"]);
+            Assert(Bridge.AdviceMaxLength == 120, "launcher and backend share the home advice limit");
+            var transport = Bridge.CompleteActionReply(Bridge.Unknown("Связь прервалась", "transport_error"), "start", actionId, false);
+            Assert(Convert.ToString(transport["advice"]).Length <= Bridge.AdviceMaxLength, "local backend fallback advice fits the home limit");
             Assert(Regex.IsMatch(actionId, "^[0-9a-f]{32}$"), "local kit failure keeps a generated operation ID");
             string events = File.ReadAllText(Path.Combine(Bridge.Root, "logs", "events.jsonl"));
             Assert(events.Contains(actionId) && events.Contains("action_started") && events.Contains("action_finished"), "operation lifecycle uses the same ID");

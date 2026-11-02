@@ -25,6 +25,7 @@ internal static class Bridge
     }
     // Mirrors scripts/runtime_config.PYTHON; tests/test_update_audit_fixes.py keeps them equal.
     internal const string PythonDir = "runtime\\python-3.12.14";
+    internal const int AdviceMaxLength = 120;
     internal static string Root
     {
         get { return Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
@@ -110,7 +111,7 @@ internal static class Bridge
         reply["action_id"] = actionId;
         string code = reply.ContainsKey("code") ? Convert.ToString(reply["code"]) : "";
         if (!Ok(reply) && !reply.ContainsKey("advice") && new[] { "timeout", "invalid_response", "process_failed", "transport_error", "process_start_failed" }.Contains(code))
-            reply["advice"] = "Открой «Проверка» и нажми «Проверить снова». Если ошибка останется, нажми «Сообщить о проблеме»: журналы приложатся сами.";
+            reply["advice"] = "Открой «Проверка» и нажми «Проверить снова». Если ошибка повторится, отправь отчёт.";
         var pending = PendingOperation(reply);
         if (pending != null) return new PendingReply(reply, CompletePendingActionAsync(pending, action, actionId, logged));
         if (logged) ActionEvent("action_finished", action, actionId, reply);

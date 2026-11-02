@@ -33,7 +33,7 @@ class ActionJournalTests(unittest.TestCase):
                 self.assertEqual(app.main(), 1)
             result = json.loads(output.getvalue())
             self.assertEqual(result.get('action_id'), 'd' * 32)
-            self.assertIn('Что попробовать:', result.get('advice', ''))
+            self.assertEqual(result.get('advice'), 'Введи пароль заново в разделе «Подключения».')
             text = (root / 'logs/events.jsonl').read_text(encoding='utf-8')
             events = [json.loads(line) for line in text.splitlines()]
             self.assertEqual([event['code'] for event in events], ['action_started', 'child_event', 'action_finished'])

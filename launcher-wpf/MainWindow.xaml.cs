@@ -439,7 +439,7 @@ namespace WindowsClaude.Launcher
                 {
                     StatusText.Text = "Действие не завершено";
                     string detail = Friendly(completed); // keep the specific cause (for example a rejected connection) from the action result
-                    NextStepText.Text = detail.Length > 0 ? detail : "Повтори проверку. Подробности ошибки в разделе «Проверка».";
+                    SetNextStep(detail, completed);
                     Show(NextActionButton, !stopAvailable);
                 }
             }
@@ -464,6 +464,14 @@ namespace WindowsClaude.Launcher
         {
             string advice = Text(result, "advice", "").Trim();
             return advice.Length == 0 || detail.Contains(advice) ? detail : (detail + " " + advice).Trim();
+        }
+
+        void SetNextStep(string detail, Dictionary<string, object> result = null)
+        {
+            string advice = Text(result, "advice", "").Trim();
+            string step = advice.Length > 0 && advice.Length <= Bridge.AdviceMaxLength && advice.IndexOfAny(new[] { '\r', '\n' }) < 0 ? advice : (detail ?? "").Trim();
+            NextStepText.Text = step.Length > 0 && step.Length <= Bridge.AdviceMaxLength && step.IndexOfAny(new[] { '\r', '\n' }) < 0
+                ? step : "Подробности и следующие действия — в разделе «Проверка».";
         }
 
         async void OnStart(object sender, RoutedEventArgs e)
@@ -970,13 +978,11 @@ namespace WindowsClaude.Launcher
             if (StatusText.Text.Length > 56) StatusText.Text = "Нужна проверка";
             if (blocker == null && !Bridge.Ok(result) && (Text(result, "code", "") == "runtime_error" || Text(result, "code", "") == "supervisor_exited")) StatusText.Text = "Запуск не подтверждён";
             if (isReadiness && Bridge.Ok(result)) StatusText.Text = RuntimeHeading(workState, gatewayState);
-            NextStepText.Text = blocker == null ? (Bridge.Ok(result) ? "Сначала поднимется защищённое подключение, затем Windows." : Friendly(result)) : Text(blocker, "detail", Bridge.Message(result));
-            if (isReadiness && Bridge.Ok(result) && runtimeActive) NextStepText.Text = "Windows: " + VmState(workState) + ". Шлюз: " + VmState(gatewayState, true) + ".";
+            SetNextStep(blocker == null ? (Bridge.Ok(result) ? "Сначала поднимется защищённое подключение, затем Windows." : Friendly(result)) : Text(blocker, "detail", Bridge.Message(result)), blocker ?? result);
+            if (isReadiness && Bridge.Ok(result) && runtimeActive) SetNextStep("Windows: " + VmState(workState) + ". Шлюз: " + VmState(gatewayState, true) + ".");
             suggestedAction = blocker == null ? "retry" : Text(blocker, "action", "retry");
             NextActionButton.Content = blocker == null ? "Проверить снова" : Text(blocker, "action_label", "Проверить снова");
             bool restore = blocker != null && (suggestedAction == "prepare" || suggestedAction == "repair_gateway" || suggestedAction == "recover_session");
-            // Restoring needs one short line; the full explanation stays on the Проверка page.
-            if (blocker != null) { string detail = Text(blocker, "detail", ""); int stop = detail.IndexOf(". "); NextStepText.Text = stop > 0 ? detail.Substring(0, stop + 1) : detail; }
             NextActionButton.Style = (Style)FindResource(restore || suggestedAction == "connection" ? "Pill" : "SoftPill");
             if (suggestedAction == "connection") NextActionButton.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "AccentDeep");
             else NextActionButton.ClearValue(System.Windows.Controls.Control.BackgroundProperty);
@@ -984,26 +990,27 @@ namespace WindowsClaude.Launcher
             if (!Bridge.Ok(result))
             {
                 // A known cause is shown as its first sentence with its own button; only an unexplained failure points to Проверка.
-                if (blocker == null) { StatusText.Text = outcomeUnknown ? "Действие не подтверждено" : "Действие не завершено"; NextStepText.Text = "Причина и что делать дальше в разделе «Проверка»."; }
+                if (blocker == null) { StatusText.Text = outcomeUnknown ? "Действие не подтверждено" : "Действие не завершено"; SetNextStep("Причина и что делать дальше в разделе «Проверка»."); }
             }
-            if (isReadiness && Flag(blocker, "setup_required") && !outcomeUnknown)
-                NextStepText.Text = Text(blocker, "detail", "Добавь или выбери подключение для запуска Windows.");
             if (Flag(Child(report, "capabilities"), "recover_session"))
             {
                 StatusText.Text = "Windows завершилась с ошибкой";
-                NextStepText.Text = "Заверши прерванный сеанс перед новым запуском.";
+                SetNextStep("Заверши прерванный сеанс перед новым запуском.");
                 suggestedAction = "recover_session"; NextActionButton.Content = "Завершить прерванный сеанс";
                 Show(NextActionButton, true); Show(StopButton, false);
             }
 
             string displayState = DisplayState(report);
             if (Child(report, "windows_settings") != null && (displayState == "failed" || displayState == "unconfirmed") && blocker == null)
-                NextStepText.Text = displayState == "failed" ? "Windows не применила выбранное разрешение. Выбери другое после выключения." : "Windows ещё не подтвердила разрешение.";
+                SetNextStep(displayState == "failed" ? "Windows не применила выбранное разрешение. Выбери другое после выключения." : "Windows ещё не подтвердила разрешение.");
             string filesState = FileSharingState(report);
-            if (blocker == null && (filesState == "failed" || filesState == "unavailable")) NextStepText.Text = "Проверь доступность выбранных папок ПК. Windows подключит их снова при следующем входе.";
-            if (blocker == null && fileServerStopped) NextStepText.Text = FileServerRestart;
-            if (blocker == null && filesState == "partial") NextStepText.Text = "Часть папок ПК недоступна. Открой «Проверка», чтобы узнать какие и почему.";
-            if (blocker == null && fileRecovery) NextStepText.Text = (fileServerStopped ? FileServerRestart + " " : "") + recoveryDetail;
+            if (blocker == null && (filesState == "failed" || filesState == "unavailable")) SetNextStep("Проверь доступность выбранных папок ПК. Windows подключит их снова при следующем входе.");
+            if (blocker == null && fileServerStopped) SetNextStep("Проверь последние файлы. Сохрани работу в Windows, выключи её в панели и запусти заново.");
+            if (blocker == null && filesState == "partial") SetNextStep("Часть папок ПК недоступна. Открой «Проверка», чтобы узнать какие и почему.");
+            if (blocker == null && fileRecovery) SetNextStep(fileServerStopped || Flag(hostFiles, "recovery_channel_failed")
+                ? "Сохрани работу в Windows, выключи её в панели и запусти заново. Подробности — в разделе «Проверка»."
+                : Flag(hostFiles, "recovery_log_failed") ? "Открой «Проверка» и отправь отчёт: журнал восстановления файлов не удалось сохранить."
+                : "Открой журнал восстановления файлов в разделе «Проверка».");
             UpdateHero();
             if (StatusText.Text != shownStatus) { shownStatus = StatusText.Text; Rise(StatusText, 0); Rise(NextStepText, 60); }
             string warning = runtimeActive ? Text(report, "network_warning", "") : "";
@@ -1264,7 +1271,7 @@ namespace WindowsClaude.Launcher
             if (runtimeActive || busy || outcomeUnknown || closing) return;
             updating = true; updateCancel = new CancellationTokenSource(); Busy(true);
             StatusText.Text = "Обновляем Pocket Windows";
-            NextStepText.Text = "На время установки панель закроется и откроется сама.";
+            SetNextStep("На время установки панель закроется и откроется сама.");
             UpdateStatusTitle.Text = "Готовим обновление";
             UpdateStatusText.Text = "Сверяем файлы с новой версией. Программа не изменена, можно отменить.";
             UpdatePercent.Text = "0%"; Show(UpdatePercent, true);
@@ -1291,7 +1298,7 @@ namespace WindowsClaude.Launcher
                 // Say it before the window disappears, so closing reads as a step of the update and not as a crash.
                 UpdateStatusTitle.Text = "Устанавливаем обновление"; Show(UpdatePercent, false);
                 UpdateStatusText.Text = "Панель закроется и откроется сама через минуту или две.";
-                StatusText.Text = "Устанавливаем обновление"; NextStepText.Text = "Панель откроется сама, когда установка закончится.";
+                StatusText.Text = "Устанавливаем обновление"; SetNextStep("Панель откроется сама, когда установка закончится.");
                 await Task.Delay(2500);
                 Close();
             }
@@ -1470,7 +1477,7 @@ namespace WindowsClaude.Launcher
                     runtimePollFailed = true;
                     UiLog("poll: status not readable: " + Bridge.Message(report));
                     Attention(AttentionPolicy.Classify(false, workState, gatewayState, outcomeUnknown));
-                    if (IsVisible) { StatusText.Text = "Состояние Windows не подтверждено"; NextStepText.Text = Bridge.Message(report); CheckedAtText.Text = "Состояние не обновилось. Повтори проверку."; }
+                    if (IsVisible) { StatusText.Text = "Состояние Windows не подтверждено"; SetNextStep(Bridge.Message(report), report); CheckedAtText.Text = "Состояние не обновилось. Повтори проверку."; }
                     return;
                 }
                 bool wasUnknown = outcomeUnknown;

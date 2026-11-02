@@ -19,6 +19,7 @@ internal static class Bridge
 {
     internal static string Root { get { return AppDomain.CurrentDomain.BaseDirectory; } }
     internal const string PythonDir = "runtime\\python-3.12.14";
+    internal const int AdviceMaxLength = 120;
     internal static readonly List<string> Calls = new List<string>();
     internal static Func<string, object, Task<Dictionary<string, object>>> Handler;
     internal static Task<Dictionary<string, object>> RunAsync(string root, string action, object payload)
@@ -118,6 +119,36 @@ internal static class LauncherLifecycleRegression
             Set(brokenWindow, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.1", V2 = true }); Call(brokenWindow, "ShowUpdateOffer");
             Assert(!(bool)Field(brokenWindow, "outcomeUnknown") && ((Button)Field(brokenWindow, "InstallUpdateButton")).IsEnabled, "Broken Python during initial diagnosis does not block independent update bootstrap");
             var window = Window();
+            var compactSetup = SetupReport();
+            var compactConnection = (Dictionary<string, object>)((Dictionary<string, object>)compactSetup["checks"])["connection"];
+            string fullContext = "Подробности проверки: " + new string('я', 180) + ". Не выключай работающую Windows.";
+            compactConnection["detail"] = fullContext;
+            compactConnection["advice"] = "Добавь или импортируй подключение.";
+            Call(window, "Display", compactSetup);
+            string homeStep = ((TextBlock)Field(window, "NextStepText")).Text;
+            Assert(homeStep == "Добавь или импортируй подключение." && !homeStep.Contains("парол"), "empty connection shows one specific short step without guessed credentials");
+            Assert(((string)Field(window, "reportText")).Contains(fullContext), "full cause and warning remain in diagnostics");
+            string credentials = "Введи пароль заново: сохранённый пароль недоступен на этом ПК.";
+            compactConnection["setup_required"] = false; compactConnection["detail"] = credentials; compactConnection["advice"] = credentials;
+            Call(window, "Display", compactSetup);
+            Assert(((TextBlock)Field(window, "NextStepText")).Text == credentials, "credential failure keeps its concrete short remedy instead of empty-connection instructions");
+            compactConnection["detail"] = fullContext; compactConnection.Remove("advice");
+            Call(window, "Display", compactSetup);
+            homeStep = ((TextBlock)Field(window, "NextStepText")).Text;
+            Assert(homeStep.Length <= Bridge.AdviceMaxLength && homeStep.Contains("Проверка") && !homeStep.Contains("яя"), "long context uses a safe diagnostics link, never cuts a warning or guesses a cause");
+            Assert(((string)Field(window, "reportText")).Contains(fullContext), "long context remains complete in the copied report");
+            foreach (int length in new[] { Bridge.AdviceMaxLength, Bridge.AdviceMaxLength + 1 })
+            {
+                string phrase = new string('с', length - 1) + ".";
+                Call(window, "SetNextStep", phrase, null);
+                homeStep = ((TextBlock)Field(window, "NextStepText")).Text;
+                Assert(homeStep.Length <= Bridge.AdviceMaxLength && (length == Bridge.AdviceMaxLength ? homeStep == phrase : homeStep.Contains("Проверка")), "home limit preserves a whole phrase or uses diagnostics fallback");
+            }
+            Bridge.Handler = (action, payload) => Task.FromResult(action == "start"
+                ? new Dictionary<string, object> { { "ok", false }, { "message", fullContext }, { "advice", credentials } } : Report());
+            var conciseFailure = (Task<bool>)Call(window, "RunAction", "start", false, null); Pump(() => conciseFailure.IsCompleted);
+            Assert(((TextBlock)Field(window, "NextStepText")).Text == credentials, "post-action diagnostic refresh preserves the short concrete remedy");
+            window = Window();
             var friendly = typeof(MainWindow).GetMethod("Friendly", BindingFlags.Static | BindingFlags.NonPublic);
             foreach (string code in new[] { "test_failed", "runtime_error" })
             {
@@ -786,6 +817,7 @@ internal static class LauncherLifecycleRegression
             string serverAction = ((TextBlock)Field(window, "NextStepText")).Text;
             Assert(serverAction.Contains("выключи") && serverAction.Contains("панели") && serverAction.Contains("запусти заново"), "a stopped host file server asks for a full safe session restart");
             Assert(!serverAction.Contains("следующем входе") && ((string)Field(window, "reportText")).Contains("Файловый сервер остановился"), "file server failure never promises recovery by guest logon alone");
+            Assert(serverAction.Length <= Bridge.AdviceMaxLength, "safe file server restart instructions fit the home limit without truncation");
             var fileRecovery = Report("running", "running");
             var recoveryFields = new Dictionary<string, object> { { "status", "ready" }, { "share_count", 1 },
                 { "recovery_required", true }, { "recovery_log", "logs/host-files-recovery-fixture.jsonl" } };
@@ -793,6 +825,10 @@ internal static class LauncherLifecycleRegression
             Call(window, "Display", fileRecovery);
             Assert(((TextBlock)Field(window, "DiagnosticSummary")).Text == "1 проблема" && (bool)Field(window, "ready"), "retained file recovery becomes visible without blocking Windows");
             Assert(((string)Field(window, "reportText")).Contains("logs/host-files-recovery-fixture.jsonl") && ((TextBlock)Field(window, "NextStepText")).Text.IndexOf("журнал",StringComparison.OrdinalIgnoreCase)>=0, "file recovery shows its journal and an actionable next step: "+((TextBlock)Field(window,"NextStepText")).Text);
+            string deepRecoveryLog = "logs/" + new string('я', 180) + ".jsonl";
+            recoveryFields["recovery_log"] = deepRecoveryLog;
+            Call(window, "Display", fileRecovery);
+            Assert(((TextBlock)Field(window, "NextStepText")).Text.Length <= Bridge.AdviceMaxLength && ((TextBlock)Field(window, "NextStepText")).Text.Contains("журнал") && ((string)Field(window, "reportText")).Contains(deepRecoveryLog), "long recovery location stays in diagnostics while home keeps a whole short journal instruction");
             recoveryFields["recovery_log_failed"] = true;
             Call(window, "Display", fileRecovery);
             Assert(((string)Field(window, "reportText")).Contains("Не удалось записать журнал"), "failed durability never claims the recovery journal was saved");
@@ -800,6 +836,7 @@ internal static class LauncherLifecycleRegression
             recoveryFields["status"] = "failed"; recoveryFields["code"] = "RECOVERY_CHANNEL_FAILED";
             Call(window, "Display", fileRecovery);
             Assert(((TextBlock)Field(window, "NextStepText")).Text.Contains("выключи") && !((string)Field(window, "reportText")).Contains("Файловый сервер остановился"), "a broken recovery channel asks for a safe restart without inventing process death");
+            Assert(((TextBlock)Field(window, "NextStepText")).Text.Length <= Bridge.AdviceMaxLength, "broken recovery channel retains safe restart instructions within the home limit");
             var clipboardFailed = Report("running", "running");
             clipboardFailed["clipboard"] = new Dictionary<string, object> { { "status", "failed" }, { "code", "CLIPBOARD_START_FAILED" } };
             Call(window, "Display", clipboardFailed);
