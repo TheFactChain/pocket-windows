@@ -358,6 +358,16 @@ def valid_controller(root, identity):
             and same_path(identity.get('image', ''), root / PYTHON / 'python.exe'))
 
 
+def foreign_root(root, state):
+    """The folder a state was written for when it is another path than this one, else None; the controller image sits at <folder>/runtime/python-x/python.exe."""
+    controller = state.get('controller')
+    image = Path(controller['image']) if isinstance(controller, dict) and isinstance(controller.get('image'), str) else Path()
+    if not image.is_absolute() or len(image.parents) <= 2:
+        return None
+    old_root = image.parents[2]
+    return None if same_path(old_root, root) else old_root
+
+
 def valid_vm_identity(root, identity):
     return (isinstance(identity, dict) and type(identity.get('pid')) is int and identity['pid'] > 0
             and type(identity.get('created_filetime')) is int and identity['created_filetime'] > 0
@@ -591,16 +601,14 @@ def recovery_snapshot(root):
             raise RuntimeError('Invalid session state; recovery refused')
         identity = state.get('process')
         if state.get('guest') == 'work-boot' and 'session_nonce' in state:
-            if state.get('status') in ('exited', 'interrupted') and not valid_work_session(root, state):
-                controller = state.get('controller')
-                image = Path(controller['image']) if isinstance(controller, dict) and isinstance(controller.get('image'), str) else Path()
-                old_root = image.parents[2] if image.is_absolute() and len(image.parents) > 2 else root
-                # Moved terminal history grants no ownership; both recorded processes must be gone.
-                if not same_path(old_root, root) and valid_work_session(old_root, state):
-                    if (same_identity(identity, process_identity(identity['pid']))
-                            or same_identity(controller, process_identity(controller['pid']))):
-                        raise RuntimeError('Historical Windows or its controller is still active; recovery refused')
-                    continue
+            old_root = foreign_root(root, state)
+            if old_root and not valid_work_session(root, state) and valid_work_session(old_root, state):
+                # A session left by another path (the drive letter changed, the flash drive came from another PC, the folder was moved),
+                # whatever its status: it grants no ownership here, and both recorded processes must be gone.
+                if (same_identity(identity, process_identity(identity['pid']))
+                        or same_identity(state['controller'], process_identity(state['controller']['pid']))):
+                    raise RuntimeError('Historical Windows or its controller is still active; recovery refused')
+                continue
             if not valid_work_session(root, state) or not state_matches(root, path, state, identity):
                 raise RuntimeError('Windows session identity is invalid; recovery refused')
             if (same_identity(identity, process_identity(identity['pid']))
@@ -1280,6 +1288,12 @@ def normal_log_descriptors(root):
             identity = state.get('process')
             valid = (state_matches(root, path, state, identity)
                      and valid_controller(root, state.get('controller')))
+            old_root = None if valid else foreign_root(root, state)
+            if old_root and valid_controller(old_root, state.get('controller')) and valid_vm_identity(old_root, identity):
+                # Left by another path or PC: its logs may go once both recorded processes are proven gone, which prune_logs checks.
+                descriptors.append({'directory': path.parent.name, 'normal': True, 'exited': True,
+                                    'processes': [identity, state['controller']]})
+                continue
             writers = [identity, state['controller']] if valid else []
             descriptors.append({'directory': path.parent.name, 'normal': True,
                                 'exited': valid and state.get('status') in ('exited', 'interrupted'), 'processes': writers})
@@ -1313,6 +1327,8 @@ def prepare_log_budget(root):
     report = prune_logs(root, normal_log_descriptors(root), process_gone=gone,
                         pin_directory=lambda path: _pinned_directory(path, create=False),
                         budget_bytes=MAX_LOG_BYTES-NORMAL_PAIR_RESERVE-EVENTS_RESERVE)
+    if report['removed_files']:
+        append_event(root, 'runtime', 'old_logs_cleaned', files=len(report['removed_files']), bytes=report['removed_bytes'])
     if not report['budget_met']:
         raise RuntimeError('Normal runtime logs reached the 50 MiB limit; protected or live logs leave insufficient space for a new session')
     report['reserved_bytes'] = NORMAL_PAIR_RESERVE

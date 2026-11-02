@@ -1,5 +1,7 @@
 """Check QEMU runstate on a diskless fixture, without booting Windows."""
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 from collections import deque
 import json
@@ -7,11 +9,13 @@ import os
 from pathlib import Path
 import subprocess
 import queue
+import socket
 import threading
 import time
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +24,90 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 @unittest.skipUnless(os.name == 'nt', 'requires bundled Windows QEMU')
 class WorkStartupNative(unittest.TestCase):
+    @contextmanager
+    def gateway_fixture(self, *, cwd=ROOT):
+        import gateway_controller
+        with tempfile.TemporaryDirectory() as temporary:
+            process = subprocess.Popen([
+                str(ROOT / 'runtime/qemu-11.1.0/qemu-system-x86_64.exe'),
+                '-machine', 'q35', '-accel', 'tcg', '-m', '32', '-S',
+                '-L', str(ROOT / 'runtime/qemu-11.1.0/share'), '-display', 'none', '-vga', 'none', '-nic', 'none',
+                '-monitor', 'none', '-serial', 'none', '-qmp', 'stdio',
+                '-device', 'pcie-root-port,id=wcportwan,chassis=1,slot=1',
+                '-device', 'pcie-root-port,id=wcportlan,chassis=2,slot=2',
+            ], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW)
+            qmp = None
+            try:
+                qmp = gateway_controller.Qmp(process, Path(temporary))
+                yield qmp
+            finally:
+                try:
+                    if qmp is not None and process.poll() is None:
+                        qmp.command('quit')
+                    process.wait(timeout=10)
+                finally:
+                    if process.poll() is None:
+                        process.kill()  # This fixture has no disks and its CPU stays paused.
+                        process.wait(timeout=10)
+                    if qmp is not None:
+                        qmp.reader.join(timeout=2)
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
+
+    def gateway_status(self):
+        import gateway_controller
+        session = {'nonce': 'a' * 32, 'revision': 'b' * 32, 'gateway_version': 'fixture'}
+        status = gateway_controller.SessionStatus(session)
+        status.accept(dict(session, event='FIREWALL_READY'), time.monotonic())
+        return status
+
+    def test_gateway_does_not_attach_nics_when_its_lan_port_is_occupied(self):
+        import gateway_controller
+        with socket.socket() as held, self.gateway_fixture() as qmp:
+            held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            held.bind(('127.0.0.1', 0))
+            held.listen()
+            status = self.gateway_status()
+            with self.assertRaises(RuntimeError):
+                gateway_controller.attach_network(qmp, status, held.getsockname()[1], None)
+            self.assertFalse(status.network_attached)
+            self.assertNotIn('wcwan:', qmp.command('human-monitor-command', {'command-line': 'info network'}))
+            self.assertFalse(qmp.command('query-status')['running'])
+
+    def test_two_gateways_claim_distinct_ports_from_the_same_preference(self):
+        import gateway_controller
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            preferred = free.getsockname()[1]
+        with self.gateway_fixture() as first, self.gateway_fixture() as second, ThreadPoolExecutor(2) as workers:
+            statuses = [self.gateway_status(), self.gateway_status()]
+            jobs = [workers.submit(gateway_controller.attach_network, qmp, status, preferred, None,
+                                   allow_port_change=True)
+                    for qmp, status in zip((first, second), statuses)]
+            ports = [job.result(timeout=15) for job in jobs]
+            self.assertEqual(len(set(ports)), 2)
+            self.assertIn(preferred, ports)
+            self.assertTrue(all(type(port) is int and 1024 <= port <= 65535 for port in ports))
+            self.assertTrue(all(status.network_attached for status in statuses))
+            for qmp in (first, second):
+                self.assertFalse(qmp.command('query-status')['running'])
+
+    def test_gateway_capture_survives_a_lan_port_retry(self):
+        import acceptance_gateway_lan as harness
+        with tempfile.TemporaryDirectory() as temporary, socket.socket() as held, \
+                self.gateway_fixture(cwd=temporary) as qmp, mock.patch.object(harness, 'ROOT', Path(temporary)):
+            held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            held.bind(('127.0.0.1', 0))
+            held.listen()
+            capture = Path(temporary) / 'wan.pcap'
+            port = harness.attach_capture(harness.gateway_controller.attach_network, qmp, self.gateway_status(),
+                                          held.getsockname()[1], capture, None, allow_port_change=True)
+            self.assertNotEqual(port, held.getsockname()[1])
+            self.assertTrue(capture.is_file())
+            self.assertTrue(capture.with_name('lan.pcap').is_file())
+            self.assertFalse(qmp.command('query-status')['running'])
+
     def test_launcher_whpx_readiness_probe_does_not_boot_guest(self):
         import portable_app
         if not portable_app.host_facts()['whpx']:

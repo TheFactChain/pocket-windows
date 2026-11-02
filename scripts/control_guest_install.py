@@ -102,15 +102,17 @@ else:
     else:arguments+=['-boot','order=c,strict=on']
 assert arguments[arguments.index('-nic')+1]=='none'
 assert not any(x in arguments for x in ['-netdev','-net','-virtfs','-fsdev','-vnc','-spice'])
+lan_port=settings['lan_port']
 if args.network!='none':
     if args.guest == 'work-boot':
         gateway = runtime.discover_guests(root).get('gateway')
         assert gateway and runtime.gateway_ready(root, gateway), 'Gateway connection must be freshly verified before Windows starts'
+        lan_port = runtime.read_json(Path(gateway['state'])).get('lan_port', lan_port)  # the gateway picked a free port for this session
     else:
         accepted=json.loads((root/'state/gateway-network-accepted.json').read_text(encoding='utf-8'))
         assert accepted['native_tests_passed'] and accepted['wan_bypass_packets']==0
     assert args.network==('isolated-lan' if work else 'gateway')
-    arguments+=network_arguments('work' if work else 'gateway',output.relative_to(root).as_posix(),lan_port=settings['lan_port'])
+    arguments+=network_arguments('work' if work else 'gateway',output.relative_to(root).as_posix(),lan_port=lan_port)
 if args.work_test_media:
     media=root/'state/windows-network-test.img'
     prepared=json.loads((root/'logs/windows-network-test-media.json').read_text(encoding='utf-8'))

@@ -242,11 +242,28 @@ class SessionRecoveryTests(unittest.TestCase):
         with self.patches():
             with self.assertRaises(RuntimeError): runtime.recovery_snapshot(self.root)
 
-    def test_malformed_or_nonterminal_old_root_state_is_not_ignored(self):
+    def test_unfinished_session_from_another_path_is_ignored_once_its_processes_are_gone(self):
+        # The flash drive was pulled or moved to another PC while Windows ran: nothing of that session can be alive here.
+        path, state = self.work()
+        historical, old = self.historical_work(state, 'running')
+        with self.patches():
+            self.assertEqual([row['state'] for row in runtime.recovery_snapshot(self.root)['work']], [str(path)])
+        self.identities = {old['process']['pid']: old['process']}
+        with self.patches():
+            with self.assertRaises(RuntimeError): runtime.recovery_snapshot(self.root)  # a live process is never ignored
+
+    def test_logs_of_a_session_left_by_another_path_become_cleanable(self):
         _, state = self.work()
         historical, old = self.historical_work(state, 'running')
         with self.patches():
-            with self.assertRaises(RuntimeError): runtime.recovery_snapshot(self.root)
+            descriptors = {item['directory']: item for item in runtime.normal_log_descriptors(self.root)}
+        item = descriptors[historical.parent.name]
+        self.assertTrue(item['exited'])
+        self.assertEqual([process['pid'] for process in item['processes']], [301, 401])  # prune_logs still proves both gone
+
+    def test_malformed_old_root_state_is_not_ignored(self):
+        _, state = self.work()
+        historical, old = self.historical_work(state, 'running')
         old.update(status='exited', session_nonce='invalid')
         historical.write_text(json.dumps(old))
         with self.patches():

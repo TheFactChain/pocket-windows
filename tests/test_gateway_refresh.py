@@ -217,15 +217,17 @@ class GatewayRefreshFlowTests(unittest.TestCase):
                     return base64.b64encode(raw).decode()
             held.enter_context(mock.patch.object(controller,'Qmp',Qmp))
             attached = []
-            def attach(qmp,status,port,index):
-                attached.append((qmp.process.pid,index))
+            held.enter_context(mock.patch.object(controller,'pick_lan_port',return_value=31861))
+            def attach(qmp,status,port,index,*,allow_port_change=False):
+                attached.append((qmp.process.pid,index,port,allow_port_change))
                 status.network_attached = True
+                return 49153 if allow_port_change else port
             held.enter_context(mock.patch.object(controller,'attach_network',side_effect=attach))
             self.assertEqual(controller.run(root),1 if unproved_exit else 0)
             replaced = not (stop_during_dns or unproved_exit)
             self.assertEqual(len(children),2 if replaced else 1)
             self.assertEqual([value['endpoint_ipv4'] for value in carriers],['203.0.113.5','203.0.113.6'] if replaced else ['203.0.113.5'])
-            self.assertEqual(attached,[(100,4),(101,9)] if replaced else [(100,4)])
+            self.assertEqual(attached,[(100,4,31861,True),(101,9,49153,False)] if replaced else [(100,4,31861,True)])
             self.assertTrue(all(name == 'proxy.example' for name in lookups))
             stop_index = next(i for i,c in enumerate(calls) if c[0] == 100 and c[1] == 'system_powerdown')
             fence = calls[:stop_index]
@@ -233,6 +235,7 @@ class GatewayRefreshFlowTests(unittest.TestCase):
             self.assertTrue(any(c[1:] == ('set_link',{'name':'wcnicwan','up':False}) for c in fence))
             self.assertEqual(windows,before)
             state = json.loads((directory/'state.json').read_text())
+            self.assertEqual(state['lan_port'],49153)
             self.assertEqual(state['generation'],2 if replaced else 1)
             if replaced:
                 self.assertEqual(state['previous_generations'][0]['reason'],'connection-refresh')

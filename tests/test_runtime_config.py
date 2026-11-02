@@ -67,6 +67,16 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertNotIn('filter-dump', ' '.join(result))
         self.assertNotIn('pcap', ' '.join(result))
 
+    def test_a_held_lan_port_is_replaced_by_a_free_dynamic_one(self):
+        import socket
+        with socket.socket() as holder:
+            holder.bind(('127.0.0.1', 0))
+            held = holder.getsockname()[1]
+            chosen = config.pick_lan_port(held)
+            self.assertNotEqual(chosen, held)
+            self.assertTrue(49152 <= chosen <= 65535)
+        self.assertEqual(config.pick_lan_port(held), held)  # free again: the configured port is kept
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -18,6 +18,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime_config import POWERSHELL, PYTHON, QEMU
+from advice import tip
 import windows_guest_settings as windows_settings
 import host_file_sharing as file_sharing
 import launch_runtime as runtime
@@ -41,7 +42,7 @@ RUNTIME_FILES = (PYTHON + '/python.exe',
                  'scripts/windows_hardware.py',
                  'scripts/host_file_sharing.py', 'scripts/file_share_carrier.py', 'scripts/clipboard_bridge.py',
                  'scripts/clipboard_files.py', 'scripts/clipboard_stage.py',
-                 'scripts/window_branding.py', QEMU + '/qemu-img.exe')
+                 'scripts/window_branding.py', 'scripts/advice.py', QEMU + '/qemu-img.exe')
 GUEST_FILES = ('images/workvm-empty.qcow2', 'state/workvm-vars.fd')
 CHECK_INFO = {
     'windows_x64': ('Версия Windows', 'Нужна 64-разрядная Windows', 'retry', 'Проверить снова'),
@@ -50,6 +51,7 @@ CHECK_INFO = {
     'runtime_state': ('Другие запуски', 'Нужно проверить состояние Windows и шлюза', 'retry', 'Проверить снова'),
     'memory': ('Память', 'Не хватает свободной памяти', 'settings', 'Настроить память'),
     'free_space': ('Место на диске', 'Не хватает места на диске', 'retry', 'Проверить снова'),
+    'location': ('Расположение папки', 'Папку нужно перенести', 'retry', 'Проверить снова'),
     'runtime_files': ('Python и QEMU', 'Повреждены файлы программы', 'prepare', 'Восстановить файлы'),
     'application_files': ('Программа', 'Нужно распаковать полный комплект', 'retry', 'Проверить после распаковки'),
     'guest_files': ('Диск Windows', 'Не найден диск Windows или файл прошивки', 'retry', 'Проверить снова'),
@@ -115,6 +117,7 @@ def host_facts():
         facts.update(ram_total_mib=memory.total // 1048576,
                      ram_available_mib=memory.available // 1048576)
     facts['admin'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    facts['build'] = sys.getwindowsversion().build
     try:
         whp = ctypes.WinDLL('WinHvPlatform.dll', winmode=0x800)
         present, written = wintypes.BOOL(), wintypes.UINT()
@@ -411,6 +414,44 @@ def verify_host(root, host=None):
     return result
 
 
+MIN_WINDOWS_BUILD = 22000  # Windows 11; the same gate as Prepare-Host.ps1
+MAX_ROOT_PATH = 180  # the updater and Python add about 135 characters below the folder, and Windows stops at 260
+
+
+def volume_facts(root):
+    """File system and drive type of the volume with the folder: the folder may sit on a flash drive that is FAT32 (no file over 4 GB) or on a share."""
+    facts = {'fs': '', 'removable': False, 'remote': False}
+    if os.name != 'nt':
+        return facts
+    anchor = os.path.splitdrive(str(root))[0] + '\\'
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel.GetDriveTypeW.restype = wintypes.UINT
+    kind = kernel.GetDriveTypeW(anchor)
+    facts.update(removable=kind == 2, remote=kind == 4)  # DRIVE_REMOVABLE, DRIVE_REMOTE
+    name = ctypes.create_unicode_buffer(32)
+    kernel.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPDWORD,
+                                             wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPWSTR, wintypes.DWORD]
+    kernel.GetVolumeInformationW.restype = wintypes.BOOL
+    if kernel.GetVolumeInformationW(anchor, None, 0, None, None, None, name, len(name)):
+        facts['fs'] = name.value.upper()
+    return facts
+
+
+def location_check(root, volume):
+    """(passed, detail) for the place of the product folder; every refusal says what to do."""
+    if volume['fs'].startswith('FAT'):
+        return False, ('Папка лежит на диске FAT32: файлы больше 4 ГБ там не помещаются, а диск Windows весит около 17 ГБ. '
+                       'Отформатируй флешку в exFAT или NTFS либо перенеси папку на другой диск.')
+    if volume['remote']:
+        return False, 'Папка лежит на сетевом диске. Скопируй её на локальный диск или флешку.'
+    length = len(str(root))
+    if length > MAX_ROOT_PATH:
+        return False, (f'Путь к папке слишком длинный ({length} знаков). Перенеси её ближе к корню диска, например в C:\\PocketWindows.')
+    kind = 'съёмный диск' if volume['removable'] else 'локальный диск'
+    return True, f"{kind.capitalize()}{', ' + volume['fs'] if volume['fs'] else ''}"
+
+
 def preflight(root, host=None, *, full=True):
     root = root.resolve(strict=True)
     host = host_facts() if host is None else host
@@ -418,10 +459,13 @@ def preflight(root, host=None, *, full=True):
 
     def check(name, passed, detail):
         title, _, action, label = CHECK_INFO[name]
+        if not passed:
+            detail = f'{detail} {tip(name)}'.rstrip()
         checks[name] = {'passed': bool(passed), 'detail': detail, 'title': title,
                         'action': action, 'action_label': label}
 
-    passed_x64 = host['windows'] and host['x64'] and host.get('windows_11') is not False
+    passed_x64 = (host['windows'] and host['x64'] and host.get('windows_11') is not False
+                  and host.get('build', MIN_WINDOWS_BUILD) >= MIN_WINDOWS_BUILD)
     check('windows_x64', passed_x64, 'Windows 11 x64' if passed_x64 else 'Pocket Windows запускается только в Windows 11 x64.')
     preparation = host_preparation_status(root, host)
     checks['whpx'] = dict(preparation, passed=preparation['ok'])
@@ -503,6 +547,11 @@ def preflight(root, host=None, *, full=True):
     check('free_space', free >= 2 * 1024 ** 3,
           f'{gib(free // 1048576)} ГБ' if free >= 2 * 1024 ** 3 else
           f'Свободно {gib(free // 1048576)} ГБ, нужно хотя бы 2 ГБ. Освободи место на этом диске.')
+    try:
+        location_ok, location_detail = location_check(root, volume_facts(root))
+    except OSError:
+        location_ok, location_detail = True, 'Не удалось определить тип диска'
+    check('location', location_ok, location_detail)
     gateway_version = None
     if full:
         missing = [name for name in RUNTIME_FILES if name.startswith('runtime/') and not (root / name).is_file()]
@@ -510,7 +559,7 @@ def preflight(root, host=None, *, full=True):
               if missing else 'На месте')
         missing = [name for name in RUNTIME_FILES if name.startswith('scripts/') and not (root / name).is_file()]
         check('application_files', not missing,
-              'Распакуй полный комплект поверх файлов приложения, сохранив личные диски и настройки. Не хватает: ' + ', '.join(missing)
+              'Не хватает файлов приложения: ' + ', '.join(missing)
               if missing else 'На месте')
         missing_guests = [name for name in GUEST_FILES if not (root / name).is_file()]
         check('guest_files', not missing_guests,
@@ -856,7 +905,7 @@ def start(root):
         code = value['gateway_error']
         message = CONNECTION_ERRORS[code]
     result = {'ok': code in ('ready', 'stopped'), 'code': code,
-              'message': message + '\n' + name, 'receipt': name}
+              'message': message + '\n' + name, 'receipt': name, 'advice': tip(code)}
     if not result['ok'] and process.poll() is None:
         result['outcome_unknown'] = True
     result.update(network_verified=False,
@@ -995,7 +1044,8 @@ def test_connection(root, request):
                         and state.get('overlay_removed') is True
                         and not runtime.engine_processes(root))
         error = state.get('error') if state and isinstance(state.get('error'), str) else None
-        return {'ok': verified, 'code': 'connection_verified' if verified else error if error in CONNECTION_ERRORS else 'connection_failed',
+        code = 'connection_verified' if verified else error if error in CONNECTION_ERRORS else 'connection_failed'
+        return {'ok': verified, 'code': code, 'advice': tip(code),
                 'message': ('Черновик подключения проверен. Сохрани настройки, чтобы применить его при следующем запуске Windows.' if draft is not None else
                     'Подключение проверено. Оно применится при следующем запуске Windows.') if verified else
                     CONNECTION_ERRORS.get(error, 'Шлюз не подтвердил подключение. Открой диагностику.'),

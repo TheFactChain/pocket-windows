@@ -22,7 +22,7 @@ from file_snapshot import locked_read, QEMU_IMG_SHA256, remove_owned_file, qemu_
 from gateway_profile import validate_session, endpoint_ipv4
 from connection_profile import validate_profile
 from profile_store import ProfileStore, _exclusive_file_wait, _pinned_directory, _plain, _identifier, _unique_keys
-from runtime_config import load_settings
+from runtime_config import load_settings, pick_lan_port
 from runtime_logs import CappedWriter, start_capped_drain
 from session_carrier import create_carrier
 from host_network import select_physical_ipv4
@@ -220,16 +220,40 @@ def select_uplink(endpoint):
     return select_physical_ipv4(endpoint)
 
 
-def attach_network(qmp, status, port, interface_index):
+def attach_network(qmp, status, port, interface_index, *, allow_port_change=False):
     if not status.firewall_ready or status.network_attached or status.failed:
         raise RuntimeError('Current firewall acknowledgement is required before attaching NICs')
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('Invalid local LAN port')
     if interface_index is not None and (type(interface_index) is not int or not 1 <= interface_index < 2**24):
         raise ValueError('Invalid physical interface index')
-    qmp.command('netdev_add', {'type': 'stream', 'id': 'wclan', 'server': True,
-        'addr': {'type': 'inet', 'host': '127.0.0.1', 'port': str(port),
-                 'numeric': True, 'ipv4': True, 'ipv6': False}})
+    for attempt in range(8):
+        qmp.command('netdev_add', {'type': 'stream', 'id': 'wclan', 'server': True,
+            'addr': {'type': 'inet', 'host': '127.0.0.1', 'port': str(port),
+                     'numeric': True, 'ipv4': True, 'ipv6': False}})
+        # QEMU acknowledges netdev_add before its asynchronous listen has succeeded.
+        deadline = time.monotonic() + 5
+        while True:
+            network = qmp.command('human-monitor-command', {'command-line': 'info network'})
+            if not isinstance(network, str):
+                raise RuntimeError('Gateway LAN listener state is invalid')
+            row = next((line for line in network.splitlines() if line.startswith('wclan: ')), '')
+            listener = row.partition('type=stream,')[2]
+            if listener == 'listening' or listener.startswith('error:'):
+                break
+            if listener != 'initializing':
+                raise RuntimeError('Gateway LAN listener was not confirmed')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Gateway LAN listener did not settle')
+            time.sleep(.05)
+        if listener == 'listening':
+            break
+        if (not allow_port_change or attempt == 7
+                or not listener.startswith('error: Failed to find an available port:')):
+            raise RuntimeError('Gateway LAN listener failed: ' + listener)
+        # The failed listen has settled; remove only this unattached backend before retrying.
+        qmp.command('netdev_del', {'id': 'wclan'})
+        port = pick_lan_port(port)
     wan = {'type': 'user', 'id': 'wcwan', 'ipv6': False, 'net': '10.0.2.0/24', 'host': '10.0.2.2'}
     if interface_index is not None:
         wan['x-wcp-outbound-if'] = interface_index
@@ -239,6 +263,7 @@ def attach_network(qmp, status, port, interface_index):
         qmp.command('device_add', {'driver': 'virtio-net-pci', 'id': name, 'netdev': network, 'mac': mac,
                                   'bus': 'wcportwan' if network == 'wcwan' else 'wcportlan'})
     status.network_attached = True
+    return port
 
 
 class Qmp:
@@ -362,6 +387,7 @@ def run(root, profile_id=None, test_only=False, *, store=None, stop_after_ready=
         raise ValueError('Draft connections are test-only')
     root = Path(root).absolute()
     settings = load_settings(root)
+    lan_port = pick_lan_port(settings['lan_port'])  # The final bound port is kept across gateway refreshes.
     carrier = process = None
     report = {}
     with ExitStack() as held:
@@ -405,7 +431,7 @@ def run(root, profile_id=None, test_only=False, *, store=None, stop_after_ready=
                           'disk': disk.relative_to(root).as_posix(), 'network_verified': False,
                           'controller': runtime.process_identity(os.getpid()), 'test_only': test_only,
                           'normal_runtime': not test_only, 'disk_identity': disk_identity,
-                          'generation': generation, 'previous_generations': list(history)}
+                          'generation': generation, 'previous_generations': list(history), 'lan_port': lan_port}
                 if history:
                     report.update(pid=history[-1]['process']['pid'], process=history[-1]['process'],
                                   refresh_proof=history[-1], status='reconnecting')
@@ -495,7 +521,10 @@ def run(root, profile_id=None, test_only=False, *, store=None, stop_after_ready=
                                             continue
                                         event = status.accept(value, time.monotonic())
                                         if event == 'FIREWALL_READY':
-                                            attach_network(qmp, status, settings['lan_port'], uplink['interface_index'])
+                                            lan_port = attach_network(qmp, status, lan_port, uplink['interface_index'],
+                                                                      allow_port_change=not history)
+                                            report['lan_port'] = lan_port
+                                            save()
                                         elif event in ('READY', 'HEALTHY'):
                                             if lan_blocked:
                                                 qmp.command('set_link', {'name': 'wcniclan', 'up': True})

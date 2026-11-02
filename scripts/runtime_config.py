@@ -17,6 +17,20 @@ VIEWER_DEFAULTS = {'schema': 1, 'start_fullscreen': False, 'remember_window': Tr
 DISPLAY_UPDATE_MS = 16  # picture update period of the SDL window, ~62 Hz: the guest display never exceeds about 60
 
 
+def pick_lan_port(preferred):
+    """The preferred port when nothing holds it, else a free one from the dynamic range: a second copy of the folder or another program may own 31861."""
+    import random
+    import socket
+    for port in [preferred] + [random.randint(49152, 65535) for _ in range(30)]:
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))  # without SO_REUSEADDR Windows refuses a held or reserved port
+            except OSError:
+                continue
+        return port
+    raise RuntimeError('No free local port for the Windows network')
+
+
 def validate_viewer_settings(value):
     if not isinstance(value, dict) or set(value) - set(VIEWER_DEFAULTS):
         raise ValueError('Unknown viewer setting')

@@ -198,17 +198,18 @@ def stop_peer(process, qmp, identity, finished, observed):
         process.wait(timeout=20)
 
 
-def attach_capture(attach, qmp, status, port, path, interface_index):
+def attach_capture(attach, qmp, status, port, path, interface_index, *, allow_port_change=False):
     class CapturingCommands:
+        captured = False
         def command(self, name, parameters=None):
-            result = qmp.command(name, parameters)
-            if name == 'netdev_add' and parameters.get('id') in ('wcwan', 'wclan'):
-                network = parameters['id']
-                capture = path if network == 'wcwan' else path.with_name('lan.pcap')
-                qmp.command('object-add', {'qom-type': 'filter-dump', 'id': 'wcacceptancecapture' + network,
-                    'netdev': network, 'file': capture.relative_to(ROOT).as_posix()})
-            return result
-    attach(CapturingCommands(), status, port, interface_index)
+            if name == 'device_add' and not self.captured:
+                for network in ('wcwan', 'wclan'):
+                    capture = path if network == 'wcwan' else path.with_name('lan.pcap')
+                    qmp.command('object-add', {'qom-type': 'filter-dump', 'id': 'wcacceptancecapture' + network,
+                        'netdev': network, 'file': capture.relative_to(ROOT).as_posix()})
+                self.captured = True
+            return qmp.command(name, parameters)
+    return attach(CapturingCommands(), status, port, interface_index, allow_port_change=allow_port_change)
 
 
 def run_peer(directory, disk, nonce, port, proxy, observed, finished):
@@ -335,7 +336,7 @@ def main():
                 before = set((ROOT / 'logs').glob('guest-gateway-boot-*'))
                 finished = threading.Event()
                 attach = gateway_controller.attach_network
-                def attach_with_capture(qmp, status, port, interface_index):
+                def attach_with_capture(qmp, status, port, interface_index, *, allow_port_change=False):
                     get = qmp.messages.get
                     def observe_reply(*args, **kwargs):
                         reply = get(*args, **kwargs)
@@ -345,8 +346,10 @@ def main():
                         return reply
                     qmp.messages.get = observe_reply
                     try:
-                        attach_capture(attach, qmp, status, port, operation / 'wan.pcap', interface_index)
+                        port = attach_capture(attach, qmp, status, port, operation / 'wan.pcap', interface_index,
+                                              allow_port_change=allow_port_change)
                         observed['capture_before_nics'] = True
+                        return port
                     finally:
                         qmp.messages.get = get
                 def observe():
@@ -364,7 +367,7 @@ def main():
                             if state.get('profile_id') != profile['profile_id'] or state.get('test_only') is not True:
                                 raise ValueError('Unrelated gateway state')
                             if state.get('status') == 'running':
-                                port = gateway_controller.load_settings(ROOT)['lan_port']
+                                port = state['lan_port']
                                 run_peer(operation, disk, nonce, port, proxy, observed, finished)
                                 break
                             if state.get('status') == 'exited':

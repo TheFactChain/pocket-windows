@@ -749,6 +749,27 @@ class PortableAppTests(unittest.TestCase):
             self.assertNotIn('fixture-do-not-log', reports[0].read_text())
             self.assertNotIn('root', saved)
 
+    def test_location_check_refuses_places_that_cannot_hold_the_disk(self):
+        local = {'fs': 'NTFS', 'removable': False, 'remote': False}
+        self.assertEqual(app.location_check(Path('C:/PocketWindows'), local), (True, 'Локальный диск, NTFS'))
+        self.assertEqual(app.location_check(Path('E:/'), local | {'fs': 'EXFAT', 'removable': True}), (True, 'Съёмный диск, EXFAT'))
+        passed, detail = app.location_check(Path('E:/'), local | {'fs': 'FAT32', 'removable': True})
+        self.assertFalse(passed)
+        self.assertIn('exFAT', detail)
+        passed, detail = app.location_check(Path('Z:/'), local | {'remote': True})
+        self.assertFalse(passed)
+        self.assertIn('сетевом диске', detail)
+        passed, detail = app.location_check(Path('C:/' + 'a' * app.MAX_ROOT_PATH), local)
+        self.assertFalse(passed)
+        self.assertIn('слишком длинный', detail)
+
+    def test_windows_10_is_refused_by_the_same_gate_as_prepare_host(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(app, 'host_facts', return_value=self.facts() | {'build': 19045}):
+            report = app.preflight(Path(directory))
+        self.assertFalse(report['checks']['windows_x64']['passed'])
+        self.assertIn('Windows 11', report['checks']['windows_x64']['detail'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -37,7 +37,7 @@ class GatewayControllerTests(unittest.TestCase):
             engine.with_name('qemu-img.exe').write_bytes(b'fixture image tool')
             held.enter_context(mock.patch.object(portable_app, 'ENGINE_SHA256', hashlib.sha256(b'fixture engine').hexdigest()))
             held.enter_context(mock.patch.object(controller, 'QEMU_IMG_SHA256', hashlib.sha256(b'fixture image tool').hexdigest()))
-            held.enter_context(mock.patch.object(controller, 'load_settings', return_value={}))
+            held.enter_context(mock.patch.object(controller, 'load_settings', return_value={'lan_port': 31861}))
             held.enter_context(mock.patch.object(controller.runtime, 'engine_path', return_value=engine))
             held.enter_context(mock.patch.object(controller.runtime, 'engine_processes', return_value={}))
             held.enter_context(mock.patch.object(controller.runtime, 'process_identity', return_value={'pid': 123}))
@@ -120,11 +120,13 @@ class GatewayControllerTests(unittest.TestCase):
     def test_firewall_ack_precedes_nics_then_fresh_ready_and_health(self):
         self.assertEqual(self.status.accept(self.event('FIREWALL_READY'), 1), 'FIREWALL_READY')
         qmp = mock.Mock()
+        qmp.command.return_value = 'wclan: index=0,type=stream,listening\r\n'
         controller.attach_network(qmp, self.status, 31861, 4)
         calls = qmp.command.call_args_list
-        self.assertEqual([call.args[0] for call in calls], ['netdev_add', 'netdev_add', 'device_add', 'device_add'])
+        self.assertEqual([call.args[0] for call in calls],
+                         ['netdev_add', 'human-monitor-command', 'netdev_add', 'device_add', 'device_add'])
         self.assertEqual(calls[0].args[1]['addr']['host'], '127.0.0.1')
-        self.assertEqual(calls[1].args[1]['x-wcp-outbound-if'], 4)
+        self.assertEqual(calls[2].args[1]['x-wcp-outbound-if'], 4)
         self.assertNotIn('hostfwd', json.dumps([c.args for c in calls]))
         self.assertEqual(self.status.accept(self.event('READY'), 2), 'READY')
         self.assertTrue(self.status.healthy(30))
@@ -156,17 +158,68 @@ class GatewayControllerTests(unittest.TestCase):
             physical.assert_not_called()
         self.status.accept(self.event('FIREWALL_READY'), 0)
         qmp = mock.Mock()
+        qmp.command.return_value = 'wclan: index=0,type=stream,listening\r\n'
         controller.attach_network(qmp, self.status, 31861, None)
-        self.assertNotIn('x-wcp-outbound-if', qmp.command.call_args_list[1].args[1])
+        self.assertNotIn('x-wcp-outbound-if', qmp.command.call_args_list[2].args[1])
 
     def test_failed_or_partial_hotplug_does_not_ack_network(self):
         self.status.accept(self.event('FIREWALL_READY'), 0)
         qmp = mock.Mock()
-        qmp.command.side_effect = [None, RuntimeError('occupied port')]
+        qmp.command.side_effect = [None, 'wclan: index=0,type=stream,listening\r\n', RuntimeError('WAN failed')]
         with self.assertRaises(RuntimeError):
             controller.attach_network(qmp, self.status, 31861, 4)
         self.assertFalse(self.status.network_attached)
         self.assertIsNone(self.status.accept(self.event('READY'), 1))
+
+    def test_initializing_lan_is_confirmed_before_wan_and_duplicate_ack_is_ignored(self):
+        self.status.accept(self.event('FIREWALL_READY'), 0)
+        qmp = mock.Mock()
+        qmp.command.side_effect = [None, 'wclan: index=0,type=stream,initializing\r\n',
+                                  'wclan: index=0,type=stream,listening\r\n', None, None, None]
+        with mock.patch.object(controller.time, 'sleep'):
+            self.assertEqual(controller.attach_network(qmp, self.status, 31861, 4), 31861)
+        self.assertTrue(self.status.network_attached)
+        self.assertIsNone(self.status.accept(self.event('FIREWALL_READY'), 1))
+        self.assertEqual(qmp.command.call_args_list[3].args[1]['id'], 'wcwan')
+
+    def test_lan_bind_retries_are_bounded_and_never_attach_wan(self):
+        self.status.accept(self.event('FIREWALL_READY'), 0)
+        qmp = mock.Mock()
+        def command(name, arguments=None):
+            if name == 'human-monitor-command':
+                return 'wclan: index=0,type=stream,error: Failed to find an available port: Unknown error\r\n'
+        qmp.command.side_effect = command
+        with self.assertRaisesRegex(RuntimeError, 'LAN listener failed'):
+            controller.attach_network(qmp, self.status, 31861, 4, allow_port_change=True)
+        additions = [call.args[1] for call in qmp.command.call_args_list if call.args[0] == 'netdev_add']
+        self.assertEqual(len(additions), 8)
+        self.assertTrue(all(item['id'] == 'wclan' for item in additions))
+        self.assertFalse(self.status.network_attached)
+
+    def test_unknown_lan_error_and_unconfirmed_state_never_retry(self):
+        for reply in ('wclan: index=0,type=stream,error: Unexpected failure\r\n',
+                      'foreign: index=0,type=stream,listening\r\n', True):
+            with self.subTest(reply=reply):
+                status = controller.SessionStatus(self.session)
+                status.accept(self.event('FIREWALL_READY'), 0)
+                qmp = mock.Mock()
+                qmp.command.side_effect = lambda name, args=None: reply if name == 'human-monitor-command' else None
+                with self.assertRaises(RuntimeError):
+                    controller.attach_network(qmp, status, 31861, 4, allow_port_change=True)
+                self.assertEqual([call.args[0] for call in qmp.command.call_args_list],
+                                 ['netdev_add', 'human-monitor-command'])
+                self.assertFalse(status.network_attached)
+
+    def test_unsettled_lan_times_out_without_deleting_or_retrying_it(self):
+        self.status.accept(self.event('FIREWALL_READY'), 0)
+        qmp = mock.Mock()
+        qmp.command.side_effect = lambda name, args=None: 'wclan: index=0,type=stream,initializing\r\n'
+        with mock.patch.object(controller.time, 'monotonic', side_effect=[0, 6]), \
+                self.assertRaises(TimeoutError):
+            controller.attach_network(qmp, self.status, 31861, 4, allow_port_change=True)
+        self.assertEqual([call.args[0] for call in qmp.command.call_args_list],
+                         ['netdev_add', 'human-monitor-command'])
+        self.assertFalse(self.status.network_attached)
 
     def test_missing_partial_nic_does_not_prevent_other_link_closure_or_acpi(self):
         for missing in ('wcniclan', 'wcnicwan'):
@@ -270,7 +323,9 @@ class GatewayControllerTests(unittest.TestCase):
     def test_outage_revokes_readiness_then_matching_recovery_is_accepted(self):
         self.assertIsNone(self.status.accept(self.event('RECONNECTING'), 0))
         self.status.accept(self.event('FIREWALL_READY'), 1)
-        controller.attach_network(mock.Mock(), self.status, 31861, 4)
+        qmp = mock.Mock()
+        qmp.command.return_value = 'wclan: index=0,type=stream,listening\r\n'
+        controller.attach_network(qmp, self.status, 31861, 4)
         self.status.accept(self.event('READY'), 2)
         self.assertEqual(self.status.accept(self.event('RECONNECTING', code='CONNECTION_LOST'), 4),
                          'RECONNECTING')
