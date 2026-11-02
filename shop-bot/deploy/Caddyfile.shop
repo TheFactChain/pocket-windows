@@ -1,0 +1,15 @@
+shop.polove.ru {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+	}
+	handle /pocket-shop/* {
+		reverse_proxy 127.0.0.1:8791
+	}
+	handle {
+		root * /opt/pocket-shop/site
+		file_server
+	}
+}

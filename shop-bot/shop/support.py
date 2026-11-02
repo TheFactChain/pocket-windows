@@ -1,0 +1,411 @@
+"""Support desk. One forum topic per buyer's conversation, one admin in charge, orders and delivery live in the same topic.
+
+Nobody owns a topic: any admin of the team answers in it and the answer goes to the buyer; a message that starts with // is a note
+for the team and is never sent. The topic name shows the state: 🔴 the buyer waits, 🟡 answered, ✅ closed.
+A paid order puts its card into the topic of its buyer (a new one if there is none); "Выдано" closes the topic.
+Closed topics are closed in Telegram and deleted after SHOP_TOPIC_KEEP_DAYS, or earlier when the group holds more than
+SHOP_TOPIC_LIMIT topics, so the list stays short.
+
+Nothing the buyer writes or the team answers is lost: it is first written to the outbox (outbox.py) and then sent; if Telegram
+refuses at that moment the background pass sends it again, and the team sees a note when a message cannot be delivered at all.
+"""
+import json
+import logging
+
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, ReplyParameters
+
+from . import net, outbox, store, texts, tickets
+from .texts import esc
+from .ui import kb
+
+log = logging.getLogger('shop')
+ICON = {'new': '🔴', 'answered': '🟡', 'closed': '✅'}
+WARN_EVERY = 60
+NO_TOPICS_AFTER = 3  # attempts to make a topic before the message goes to the group itself
+
+
+def topic_link(chat_id, topic_id):
+    raw = str(chat_id)
+    return 'https://t.me/c/%s/%d' % (raw[4:] if raw.startswith('-100') else raw.lstrip('-'), topic_id)
+
+
+def mention(user_id, name):
+    return '<a href="tg://user?id=%d">%s</a>' % (user_id, esc(name))
+
+
+class TopicUnavailable(Exception):
+    """A topic could not be made right now (Telegram refused or was unreachable)."""
+
+
+def verdict(error):
+    """What to do with a failed delivery: retry later, make a new topic, or give up (the buyer blocked the bot, a bad request)."""
+    if isinstance(error, TelegramForbiddenError):
+        return 'fail'
+    if isinstance(error, TopicUnavailable):
+        return 'retry'
+    text = str(error).lower()
+    if 'thread' in text or 'topic_closed' in text or 'topic_deleted' in text:
+        return 'thread'
+    if isinstance(error, TelegramBadRequest):
+        return 'fail'
+    return 'retry'
+
+
+def dump_markup(markup):
+    return markup.model_dump_json(exclude_none=True) if markup is not None else None
+
+
+class SupportDesk:
+    """Mixed into Shop: needs bot, conn, cfg, now(), is_admin(), db(), warned."""
+
+    # ----- the outbox: delivery that is not lost -----
+    async def send_out(self, key, kind, payload):
+        """Write the message down and send it. 'done', 'queued' (Telegram failed now, the background pass will send it) or 'failed'."""
+        row, created = await self.db(outbox.add, key, kind, payload, self.now())
+        if row['status'] != 'pending':
+            return row['status']
+        if not created and row['next_at'] > self.now():
+            return 'queued'  # an earlier attempt failed and waits for its time
+        return await self.flush(row)
+
+    async def flush(self, row):
+        if row['key'].startswith('key:'):
+            async with self.activation_lock:
+                current = self.conn.execute('SELECT * FROM outbox WHERE id=?', (row['id'],)).fetchone()
+                if current['status'] != 'pending':
+                    return current['status']
+                return await self._flush(current)
+        return await self._flush(row)
+
+    async def _flush(self, row):
+        payload = json.loads(row['payload'])
+        error = None
+        for attempt in (0, 1):
+            try:
+                await self.dispatch(row, payload)
+                await self.db(outbox.done, row['id'])
+                return 'done'
+            except Exception as caught:
+                error = caught
+                if attempt == 0 and verdict(caught) == 'thread' and payload.get('ticket'):
+                    log.warning('topic of ticket %s is gone, making a new one: %s', payload['ticket'], caught)
+                    await self.db(tickets.set_topic, payload['ticket'], None)
+                    continue
+                break
+        if verdict(error) == 'retry':
+            if not await self.db(outbox.retry, row['id'], self.now(), repr(error), bool(payload.get('delivery_order'))):
+                return 'queued'
+        else:
+            await self.db(outbox.fail, row['id'], repr(error))
+        log.warning('not delivered %s: %s', row['key'], error)
+        await self.report_undelivered(row, payload, error)
+        return 'failed'
+
+    async def dispatch(self, row, p):
+        kind, chat = row['kind'], self.cfg['support_chat']
+        if kind == 'text':
+            if p.get('delivery_order'):
+                order = store.order(self.conn, p['delivery_order'])
+                if order is None or order['status'] not in (store.PAID, store.TAKEN):
+                    return  # a refund or dispute cancels a queued key before it is sent
+            markup = InlineKeyboardMarkup.model_validate_json(p['markup']) if p.get('markup') else None
+            token = net.RETRY_IN_OUTBOX.set(bool(p.get('delivery_order')))
+            try:
+                await self.bot.send_message(p['chat'], p['text'], reply_markup=markup)
+            finally:
+                net.RETRY_IN_OUTBOX.reset(token)
+        elif kind == 'copy':
+            await self.bot.copy_message(p['chat'], p['from'], p['id'])
+        elif kind == 'topic_note':
+            ticket = tickets.by_id(self.conn, p['ticket'])
+            thread = await self.ensure_topic(ticket, reopen=p.get('reopen'), tries=row['tries'])
+            await self.bot.send_message(chat, p['text'], **({'message_thread_id': thread} if thread else {}))
+        elif kind == 'copy_in':
+            ticket = tickets.by_id(self.conn, p['ticket'])
+            thread = await self.ensure_topic(ticket, reopen=p.get('reopen'), tries=row['tries'])
+            if p.get('note'):
+                await self.bot.send_message(chat, '<b>%s</b>' % p['note'], message_thread_id=thread)
+            params = {'message_thread_id': thread} if thread else {}
+            if p.get('reply_to'):
+                params['reply_parameters'] = ReplyParameters(message_id=p['reply_to'], allow_sending_without_reply=True)
+            await self.bot.copy_message(chat, p['from'], p['id'], **params)
+        else:
+            raise ValueError('unknown outbox kind %r' % kind)
+
+    async def report_undelivered(self, row, p, error):
+        """The team learns about a message that did not reach the buyer; for a message that did not reach the team there is only the log."""
+        if row['kind'] not in ('text', 'copy'):
+            return
+        reason = 'покупатель заблокировал бота' if isinstance(error, TelegramForbiddenError) else 'Telegram не принял сообщение'
+        try:
+            await self.to_buyer(p['chat'], '⚠️ Не доставлено покупателю: %s. Напиши ему другим способом.' % reason, subject='Недоставленное сообщение')
+        except Exception:
+            log.exception('report undelivered')
+
+    async def flush_due(self):
+        for row in await self.db(outbox.due, self.now(), 20):
+            await self.flush(row)
+
+    async def tell(self, user_id, text, markup=None, key=None):
+        """A message to a buyer. With a key it is written to the outbox first and so never lost or sent twice."""
+        if key:
+            return await self.send_out(key, 'text', {'chat': user_id, 'text': text, 'markup': dump_markup(markup)})
+        try:
+            await self.bot.send_message(user_id, text, reply_markup=markup)
+        except Exception:
+            log.exception('message to %s', user_id)
+
+    # ----- ticket view -----
+    def buyer_label(self, user_id):
+        buyer = self.conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        if buyer is None:
+            return str(user_id)
+        return '@%s' % buyer['username'] if buyer['username'] else (buyer['name'] or str(user_id))
+
+    def topic_name(self, ticket):
+        state = 'closed' if ticket['status'] == 'closed' else ('answered' if ticket['last_out'] > ticket['last_in'] else 'new')
+        waiting = [row['title'] for row in self.conn.execute('SELECT title FROM orders WHERE user_id=? AND status IN (?,?,?) ORDER BY created_at',
+                                                             (ticket['user_id'], store.PAID, store.TAKEN, store.REVIEW))]
+        order = ' · 💰 %s' % ', '.join(waiting) if waiting and state != 'closed' else ''
+        return ('%s №%d %s%s' % (ICON[state], ticket['id'], self.buyer_label(ticket['user_id']), order))[:120]
+
+    def card_text_for(self, ticket):
+        orders = store.user_orders(self.conn, ticket['user_id'], 3)
+        buyer = '%s (%d)' % (esc(self.buyer_label(ticket['user_id'])), ticket['user_id'])
+        return texts.ticket_card(ticket, buyer, orders)
+
+    @staticmethod
+    def ticket_markup(ticket):
+        tid = ticket['id']
+        if ticket['status'] == 'closed':
+            return kb([('Открыть снова', 'tk:reopen:%d' % tid)])
+        return kb([('Закрыть', 'tk:close:%d' % tid)])
+
+    async def refresh_ticket(self, ticket):
+        """Topic name and card show the current state; a failure here never blocks the conversation."""
+        if not ticket['topic_id']:
+            return
+        chat = self.cfg['support_chat']
+        try:
+            await self.bot.edit_forum_topic(chat_id=chat, message_thread_id=ticket['topic_id'], name=self.topic_name(ticket))
+        except Exception:
+            log.debug('topic name not changed', exc_info=True)
+        if ticket['card_msg']:
+            try:
+                await self.bot.edit_message_text(self.card_text_for(ticket), chat_id=chat, message_id=ticket['card_msg'],
+                                                 reply_markup=self.ticket_markup(ticket))
+            except Exception:
+                log.debug('card not changed', exc_info=True)
+
+    async def refresh_for_user(self, user_id):
+        ticket = tickets.current(self.conn, user_id)
+        if ticket:
+            await self.refresh_ticket(ticket)
+
+    async def create_topic(self, ticket):
+        """A topic and a card for a new ticket. Raises when Telegram refuses: the caller retries."""
+        chat = self.cfg['support_chat']
+        topic = await self.bot.create_forum_topic(chat_id=chat, name=self.topic_name(ticket))
+        await self.db(tickets.set_topic, ticket['id'], topic.message_thread_id)
+        ticket = tickets.by_id(self.conn, ticket['id'])
+        card = await self.bot.send_message(chat, self.card_text_for(ticket), message_thread_id=topic.message_thread_id,
+                                           reply_markup=self.ticket_markup(ticket))
+        await self.db(tickets.set_card, ticket['id'], card.message_id)
+        return tickets.by_id(self.conn, ticket['id'])
+
+    async def ensure_topic(self, ticket, reopen=False, tries=0):
+        """The topic of the ticket: made when there is none, opened again when the ticket was reopened. None only when the group
+        cannot make topics at all (then the message goes to the group itself rather than nowhere)."""
+        if ticket['topic_id'] is None:
+            try:
+                ticket = await self.create_topic(ticket)
+            except Exception as error:
+                if tries < NO_TOPICS_AFTER:
+                    raise TopicUnavailable(str(error)) from error  # not a final refusal: the outbox tries again
+                log.exception('ticket topic')
+                return None
+        elif reopen:
+            try:
+                await self.bot.reopen_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
+            except Exception:
+                log.debug('topic not reopened', exc_info=True)
+            await self.refresh_ticket(ticket)
+        return ticket['topic_id']
+
+    async def to_buyer(self, user_id, text, markup=None, subject='', reply_to=None):
+        """A message of the bot into the topic of this buyer (the order card, alerts): found, reopened or made. Raises on failure."""
+        ticket, kind = await self.db(tickets.for_message, user_id, subject or 'Заказ', self.now())
+        for attempt in (0, 1):
+            try:
+                thread = await self.ensure_topic(ticket, reopen=kind == 'reopened' and attempt == 0, tries=NO_TOPICS_AFTER)
+                params = {'message_thread_id': thread} if thread else {}
+                if reply_to:
+                    params['reply_parameters'] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+                return await self.bot.send_message(self.cfg['support_chat'], text, reply_markup=markup, **params)
+            except Exception as error:
+                if attempt or verdict(error) != 'thread':
+                    raise
+                await self.db(tickets.set_topic, ticket['id'], None)  # the topic was deleted by hand: make a new one
+                ticket = tickets.by_id(self.conn, ticket['id'])
+
+    # ----- the buyer writes -----
+    async def relay_to_support(self, message, subject, note=''):
+        """The buyer's message is written down first, then sent to the topic of their ticket (a new ticket gets a topic and a card)."""
+        user, now = message.from_user, self.now()
+        ticket, kind = await self.db(tickets.for_message, user.id, subject, now)
+        name_before = self.topic_name(ticket)
+        await self.db(tickets.note_in, ticket['id'], now)  # the waiting timer runs even if Telegram is down right now
+        fresh = tickets.by_id(self.conn, ticket['id'])
+        if kind == 'existing' and self.topic_name(fresh) != name_before:
+            await self.refresh_ticket(fresh)  # an answered topic waits for the team again
+        await self.send_out('in:%d:%d' % (user.id, message.message_id), 'copy_in',
+                            {'ticket': ticket['id'], 'from': user.id, 'id': message.message_id, 'reopen': kind == 'reopened',
+                             'note': note if kind == 'existing' else ''})
+        if kind == 'new':
+            await message.answer(texts.ticket_opened(ticket))
+        elif kind == 'reopened':
+            await message.answer(texts.ticket_reopened(ticket))
+
+    def support_screen(self, user_id):
+        ticket = tickets.current(self.conn, user_id)
+        return texts.support(ticket)
+
+    async def receipt_to_team(self, message, order):
+        """The buyer's screenshot of the transfer goes under the order card, where the team looks for the money."""
+        ticket, kind = await self.db(tickets.for_message, message.from_user.id, 'Заказ ' + order['id'], self.now())
+        await self.send_out('in:%d:%d' % (message.from_user.id, message.message_id), 'copy_in',
+                            {'ticket': ticket['id'], 'from': message.from_user.id, 'id': message.message_id, 'reopen': kind == 'reopened',
+                             'reply_to': order['card_msg'], 'note': ''})
+
+    # ----- the team answers -----
+    async def note_in_topic(self, ticket, text):
+        if not ticket['topic_id']:
+            return
+        try:
+            await self.bot.send_message(self.cfg['support_chat'], text, message_thread_id=ticket['topic_id'])
+        except Exception:
+            log.debug('note not sent', exc_info=True)
+
+    async def on_owner_reply(self, message: Message):
+        if message.from_user is None or message.from_user.is_bot or not self.is_admin(message.from_user.id):
+            return
+        text = message.text or message.caption or ''
+        if text.startswith('/'):  # commands, and // for notes among the team
+            return
+        ticket = tickets.by_topic(self.conn, message.message_thread_id)
+        if ticket is None:
+            return await self.deliver_by_reply(message)
+        admin, now = message.from_user, self.now()
+        await self.db(tickets.touch_staff, admin.id, admin.full_name, admin.username, now)
+        if ticket['status'] != 'open':
+            return await self.warn(ticket, now, 'Обращение закрыто, покупателю это не уйдёт. Нажми «Открыть снова» на карточке.')
+        name_before = self.topic_name(ticket)
+        status = await self.send_out('out:%d:%d' % (message.chat.id, message.message_id), 'copy',
+                                     {'chat': ticket['user_id'], 'from': message.chat.id, 'id': message.message_id})
+        await self.db(tickets.note_out, ticket['id'], now)
+        fresh = tickets.by_id(self.conn, ticket['id'])
+        if self.topic_name(fresh) != name_before:
+            await self.refresh_ticket(fresh)  # 🔴 became 🟡
+        if status == 'queued':
+            await self.note_in_topic(ticket, '⏳ Telegram не принял сообщение сразу. Отправлю сам, как только получится.')
+
+    async def deliver_by_reply(self, message):
+        """Cards of earlier versions lie in the common topic of the orders: an answer to such a card goes to that buyer."""
+        reply = message.reply_to_message
+        row = self.conn.execute('SELECT id, user_id FROM orders WHERE card_msg=?', (reply.message_id,)).fetchone() if reply else None
+        if row is None:
+            return
+        status = await self.send_out('out:%d:%d' % (message.chat.id, message.message_id), 'copy',
+                                     {'chat': row['user_id'], 'from': message.chat.id, 'id': message.message_id})
+        if status == 'failed':
+            return await self.note_in_orders(message, '⚠️ Не удалось отправить: покупатель мог остановить бота.')
+        await self.note_in_orders(message, '✅ Отправлено покупателю по заказу %s. Теперь нажми «Выдано» на карточке.' % row['id']
+                                  if status == 'done' else '⏳ Отправлю сам, как только Telegram примет сообщение.')
+
+    async def note_in_orders(self, message, text):
+        try:
+            await self.bot.send_message(self.cfg['support_chat'], text, message_thread_id=message.message_thread_id,
+                                        reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        except Exception:
+            log.debug('note not sent', exc_info=True)
+
+    async def warn(self, ticket, now, text):
+        if now - self.warned.get(ticket['id'], 0) < WARN_EVERY:
+            return
+        self.warned[ticket['id']] = now
+        await self.note_in_topic(ticket, '⚠️ ' + text)
+
+    async def close_ticket(self, ticket_id, notify=True):
+        ticket = await self.db(tickets.close, ticket_id, self.now())
+        if ticket is None:
+            return None
+        await self.refresh_ticket(ticket)
+        if ticket['topic_id']:
+            try:
+                await self.bot.close_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
+            except Exception:
+                log.debug('topic not closed', exc_info=True)
+        if notify:
+            await self.tell(ticket['user_id'], texts.ticket_closed_buyer(ticket), key='closed:%d:%d' % (ticket['id'], self.now()))
+        return ticket
+
+    async def on_ticket_action(self, call: CallbackQuery):
+        if not self.is_admin(call.from_user.id):
+            return await call.answer('Недоступно.', show_alert=True)
+        _, action, raw = call.data.split(':')
+        ticket, admin, now = tickets.by_id(self.conn, int(raw)), call.from_user, self.now()
+        if ticket is None:
+            return await call.answer('Обращение не найдено.', show_alert=True)
+        await self.db(tickets.touch_staff, admin.id, admin.full_name, admin.username, now)
+        if action == 'close':
+            if await self.close_ticket(ticket['id']) is None:
+                return await call.answer('Уже закрыто.')
+        elif action == 'reopen':
+            ticket = await self.db(tickets.reopen, ticket['id'], now)
+            if ticket is None:
+                return await call.answer('Эту тему уже убрали, пусть покупатель напишет заново.', show_alert=True)
+            try:
+                await self.bot.reopen_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
+            except Exception:
+                log.debug('topic not reopened', exc_info=True)
+            await self.refresh_ticket(ticket)
+            await self.note_in_topic(ticket, '🔄 Открыто снова: %s.' % mention(admin.id, admin.full_name))
+        await call.answer()
+
+    # ----- overview and reminders -----
+    def team_mentions(self, ticket=None):
+        """Everybody on the team: nobody owns a topic."""
+        return ' '.join(mention(admin, tickets.staff_name(self.conn, admin)) for admin in sorted(self.cfg['admins']))
+
+    async def on_tickets_command(self, message: Message):
+        if message.from_user is None or not self.is_admin(message.from_user.id):
+            return
+        rows = tickets.open_list(self.conn)
+        now = self.now()
+        items = [{'id': t['id'], 'who': esc(self.buyer_label(t['user_id'])), 'state': texts.ticket_state(t),
+                  'minutes': max(0, (now - t['last_in']) // 60) if t['last_in'] > t['last_out'] else 0,
+                  'link': topic_link(self.cfg['support_chat'], t['topic_id']) if t['topic_id'] else ''} for t in rows]
+        await message.answer(texts.ticket_list(items))
+
+    async def nudge_waiting(self):
+        """A buyer who waited too long gets the team's attention once: the person in charge, or everybody if nobody is."""
+        for ticket in await self.db(tickets.waiting, self.now(), self.cfg['nudge_minutes']):
+            await self.note_in_topic(ticket, texts.nudge(self.cfg['nudge_minutes'], self.team_mentions(ticket)))
+            await self.db(tickets.mark_nudged, ticket['id'])
+
+    async def clean_topics(self):
+        """Topics of long closed tickets are deleted so the group does not fill up (sooner when there are too many);
+        the ticket stays in the database."""
+        now = self.now()
+        rows = list(await self.db(tickets.expired_topics, now, self.cfg['topic_keep_days']))
+        known = {t['id'] for t in rows}
+        rows += [t for t in await self.db(tickets.surplus_topics, now, self.cfg.get('topic_limit', 400)) if t['id'] not in known]
+        for ticket in rows:
+            try:
+                await self.bot.delete_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
+            except Exception as error:
+                if 'not found' not in str(error).lower() and 'invalid' not in str(error).lower():
+                    log.warning('topic %s not deleted: %s', ticket['topic_id'], error)
+                    continue
+            await self.db(tickets.mark_topic_deleted, ticket['id'])

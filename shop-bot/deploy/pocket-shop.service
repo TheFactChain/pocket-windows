@@ -1,0 +1,29 @@
+[Unit]
+Description=Pocket Windows shop bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pocket-shop
+Group=pocket-shop
+WorkingDirectory=/opt/pocket-shop
+ExecStart=/opt/pocket-shop/venv/bin/python -B -m shop
+EnvironmentFile=/etc/pocket-shop/env
+LoadCredential=bot-token:/etc/pocket-shop/bot-token
+LoadCredential=antilopay-secret-id:/etc/pocket-shop/antilopay-secret-id
+LoadCredential=antilopay-private-key:/etc/pocket-shop/antilopay-private-key
+LoadCredential=antilopay-callback-key:/etc/pocket-shop/antilopay-callback-key
+LoadCredential=lava-api-key:/etc/pocket-shop/lava-api-key
+LoadCredential=lava-webhook-key:/etc/pocket-shop/lava-webhook-key
+LoadCredential=payanyway-code:/etc/pocket-shop/payanyway-code
+StateDirectory=pocket-shop
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/pocket-shop
+
+[Install]
+WantedBy=multi-user.target
