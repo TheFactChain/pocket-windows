@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/runtime_config.py'
 config = None
@@ -17,13 +18,42 @@ class RuntimeConfigTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(config, 'Portable settings implementation is missing')
 
-    def test_defaults_preserve_current_resources_and_private_lan(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            settings = config.load_settings(Path(temporary))
-        self.assertEqual(settings['work_memory_mib'], 4096)
-        self.assertEqual(settings['gateway_memory_mib'], 1024)
-        self.assertEqual(settings['vcpus'], 2)
-        self.assertEqual(settings['lan_port'], 31861)
+    def test_updater_work_names_accept_only_short_and_legacy_labels(self):
+        for name in ('u-' + 'a' * 16, 'app-updater-' + 'b' * 32):
+            self.assertTrue(config.updater_work_name(name))
+        for name in (None, 1, 'u-' + 'A' * 16, 'u-' + 'a' * 15,
+                     'u-' + 'a' * 17, 'u-' + 'a' * 16 + '\n',
+                     'app-updater-' + 'b' * 31, 'state/u-' + 'a' * 16,
+                     '../u-' + 'a' * 16, 'u-' + 'a' * 16 + '/py',
+                     'pocket-windows-updater-' + 'a' * 32, 'a' * 32):
+            self.assertFalse(config.updater_work_name(name), name)
+
+    def test_initial_resources_follow_host_without_writing_config(self):
+        for ram, cpus, expected in ((8192, 4, (4096, 512, 2)),
+                                    (16384, 8, (4096, 1024, 4)),
+                                    (32768, 16, (8192, 1024, 4))):
+            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as temporary, \
+                    mock.patch.object(config, 'host_resources', create=True,
+                                      return_value={'ram_total_mib': ram, 'logical_processors': cpus}):
+                root = Path(temporary)
+                settings = config.load_settings(root)
+                self.assertEqual(tuple(settings[key] for key in ('work_memory_mib', 'gateway_memory_mib', 'vcpus')), expected)
+                self.assertEqual(settings['lan_port'], 31861)
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_explicit_resources_survive_a_move_to_a_different_host(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(config, 'host_resources', create=True,
+                                  return_value={'ram_total_mib': 8192, 'logical_processors': 4}):
+            root = Path(temporary)
+            path = root / 'config/runtime.json'
+            path.parent.mkdir()
+            value = {'schema': 1, 'work_memory_mib': 3072, 'gateway_memory_mib': 768, 'vcpus': 3}
+            path.write_text(json.dumps(value))
+            before = path.read_bytes()
+            settings = config.load_settings(root)
+            self.assertEqual(tuple(settings[key] for key in ('work_memory_mib', 'gateway_memory_mib', 'vcpus')), (3072, 768, 3))
+            self.assertEqual(path.read_bytes(), before)
 
     def test_public_config_cannot_contain_profile_or_secret_fields(self):
         with tempfile.TemporaryDirectory() as temporary:

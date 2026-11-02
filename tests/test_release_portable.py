@@ -127,6 +127,44 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(journal['schema'], 2)
         self.assertEqual(journal['target_id'], release.identity(self.target))
 
+    def test_cleanup_download_accepts_short_and_legacy_work_names(self):
+        for name in ('u-' + 'a' * 16, 'app-updater-' + 'b' * 32):
+            archive = self.target/'state'/name/'app.zip'
+            data = b'verified download'
+            self.write(archive.parent, archive.name, data)
+            sha = hashlib.sha256(data).hexdigest()
+            self.write(archive.parent, 'download.json', json.dumps(
+                {'schema': 1, 'release_id': self.info['release_id'], 'sha256': sha}).encode())
+            release.cleanup_download(self.target, archive, sha, self.info['release_id'])
+            self.assertFalse(archive.parent.exists())
+
+    def test_cleanup_download_preserves_invalid_work_name(self):
+        name = 'u-' + 'a' * 17
+        archive = self.target/'state'/name/'app.zip'
+        self.write(archive.parent, archive.name, b'foreign')
+        release.cleanup_download(self.target, archive, 'b' * 64, self.info['release_id'])
+        self.assertEqual(archive.read_bytes(), b'foreign')
+
+    def test_path_preflight_accounts_for_python_atomic_gateway_manifest(self):
+        target = Path(self.base.anchor)/('r' * (103 - len(self.base.anchor)))
+        self.assertEqual(len(str(target)), 103)
+        with mock.patch.object(release, 'long_paths_enabled', return_value=False):
+            release.check_update_paths(target, ['Launcher.exe'])
+            with self.assertRaisesRegex(ValueError, 'ближе к корню'):
+                release.check_update_paths(target, ['scripts/' + 'f' * 140 + '.py'])
+            with self.assertRaisesRegex(ValueError, 'ближе к корню'):
+                release.check_update_paths(target, ['Launcher.exe'], 'v' * 64)
+        self.assertFalse(target.exists())
+
+    def test_path_refusal_does_not_create_transaction_or_change_target(self):
+        before = {str(path.relative_to(self.target)): path.read_bytes() for path in self.target.rglob('*') if path.is_file()}
+        state_before = set((self.target/'state').iterdir())
+        with mock.patch.object(release, 'check_update_paths', side_effect=ValueError('Папку ближе к корню')):
+            with self.assertRaisesRegex(ValueError, 'ближе к корню'):
+                release.apply_update(self.bundle, self.target)
+        self.assertEqual(before, {str(path.relative_to(self.target)): path.read_bytes() for path in self.target.rglob('*') if path.is_file()})
+        self.assertEqual(set((self.target/'state').iterdir()), state_before)
+
     def test_external_complete_runner_recovers_moved_legacy_without_using_installed_scripts(self):
         journal = self.recovery_fixture(1, 'installed')
         saved = self.target / 'state' / ('app-updater-' + 'b' * 32)
@@ -390,6 +428,27 @@ class ReleaseTests(unittest.TestCase):
         self.manifest.update(release_id=self.info['release_id'], common_files=release.common_records(self.app))
         self.save_manifest()
         return old_manifest
+
+    def test_new_public_config_defers_resources_to_the_recipient_host(self):
+        master = self.base / 'master'
+        master.mkdir()
+        rows = []
+        for name in ('candidate.qcow2', 'vars.fd'):
+            self.write(master, name, b'fixture master')
+            rows.append(release.file_record(master / name, name))
+        def observe(*args):
+            settings = json.loads((self.bundle / 'public/config/runtime.json').read_text())
+            self.assertTrue({'work_memory_mib', 'gateway_memory_mib', 'vcpus'}.isdisjoint(settings))
+            self.assertEqual(settings['lan_port'], 31861)
+            raise RuntimeError('public config observed before archiving')
+        with mock.patch.object(release, 'source_commit', return_value=self.info['source_commit']), \
+                mock.patch.object(release, 'master_files', return_value=rows), \
+                mock.patch.object(release.shutil, 'disk_usage', return_value=mock.Mock(free=20 * 1024**3)), \
+                mock.patch('portable_app.repair_gateway', return_value={'ok': True}), \
+                mock.patch.object(release, 'run_logged', side_effect=observe), \
+                self.assertRaisesRegex(RuntimeError, 'public config observed'):
+            release.package_release(self.bundle, ROOT, master)
+        self.assertEqual((self.target / 'config/runtime.json').read_bytes(), self.before['config/runtime.json'])
 
     def test_light_package_ships_only_changed_files_and_installs(self):
         result = release.package_app(self.bundle, self.next_release())

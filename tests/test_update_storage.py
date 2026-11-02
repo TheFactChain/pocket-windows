@@ -117,6 +117,37 @@ class StorageTests(unittest.TestCase):
         self.assertIn(previous[3], references)
         self.assertIn(current[3], references)
 
+    def test_short_toolkit_references_and_recovery_names(self):
+        current = self.install_catalog(1)
+        old = self.index(2)
+        keep = 'app-update-' + '1' * 32
+        self.journal(keep, 'committed', current)
+        tools = self.tools('u-' + 'a' * 16, old)
+        self.assertIn(old[3], storage.referenced_chunks(self.target, (keep,)))
+        for schema in (1, 2):
+            self.put(self.target/'state/update-recovery.json', json.dumps(
+                {'schema': schema, 'work': str(tools) if schema == 1 else tools.name}).encode())
+            with mock.patch.object(storage.release, 'project_processes', return_value={}):
+                storage.cleanup(self.target, keep)
+            self.assertTrue(tools.exists())
+        (self.target/'state/update-recovery.json').unlink()
+        with mock.patch.object(storage.release, 'project_processes', return_value={}):
+            result = storage.cleanup(self.target, keep)
+        self.assertIn(tools.name, result['deleted_tools'])
+        self.assertFalse(tools.exists())
+
+    def test_short_toolkit_reparse_is_rejected_before_collection(self):
+        index = self.index(1)
+        tools = self.tools('u-' + 'a' * 16, index)
+        plain = storage._plain
+        def reject(path):
+            if path == tools:
+                raise ValueError('Reparse fixture')
+            return plain(path)
+        with mock.patch.object(storage, '_plain', side_effect=reject):
+            with self.assertRaisesRegex(ValueError, 'Reparse'):
+                storage.referenced_chunks(self.target)
+
     def test_hardlinked_gc_candidate_blocks_deletion(self):
         self.install_catalog(1)
         keep = 'app-update-'+'1'*32

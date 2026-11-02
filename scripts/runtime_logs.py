@@ -143,9 +143,12 @@ def append_event(root, component, code, **fields):
                   'mono_ms': int(time.monotonic() * 1000), 'pid': os.getpid(),
                   'component': str(component), 'code': str(code),
                   **{key: value[:2000] if isinstance(value, str) else value for key, value in fields.items() if value is not None}}
+        action_id = os.environ.get('POCKET_WINDOWS_ACTION_ID', '')
+        if re.fullmatch('[a-f0-9]{32}', action_id):
+            record['action_id'] = action_id
         line = (json.dumps(record, ensure_ascii=False, default=str) + '\n').encode('utf-8')
         if len(line) > 16384:
-            line = (json.dumps({key: record[key] for key in ('utc', 'mono_ms', 'pid', 'component', 'code')}
+            line = (json.dumps({key: record[key] for key in ('utc', 'mono_ms', 'pid', 'component', 'code', 'action_id') if key in record}
                                | {'truncated': True}, ensure_ascii=False) + '\n').encode('utf-8')
         logs = Path(os.path.abspath(root)) / 'logs'
         path = logs / EVENTS

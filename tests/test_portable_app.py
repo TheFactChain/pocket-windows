@@ -458,6 +458,28 @@ class PortableAppTests(unittest.TestCase):
             self.assertIn('Нужно 6 ГБ', report['checks']['memory']['detail'])
             self.assertIn('свободно 0,5 ГБ', report['checks']['memory']['detail'])
 
+    def test_eight_gib_host_can_use_initial_settings_with_five_gib_free(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            host = self.facts(5120) | {'ram_total_mib': 8192, 'logical_processors': 4}
+            report = app.preflight(Path(temporary), host=host, full=False)
+            self.assertTrue(report['checks']['memory']['passed'])
+            self.assertEqual(report['settings']['work_memory_mib'], 4096)
+            self.assertEqual(report['settings']['gateway_memory_mib'], 512)
+
+    def test_disk_reserve_and_exfat_warning_are_separate_from_blocking_errors(self):
+        volume = {'fs': 'EXFAT', 'removable': True, 'remote': False}
+        for free, passed, warning in ((4, False, False), (5, True, True), (10, True, False)):
+            with self.subTest(free=free), tempfile.TemporaryDirectory() as temporary, \
+                    mock.patch.object(app.shutil, 'disk_usage', return_value=mock.Mock(free=free * 1024**3)), \
+                    mock.patch.object(app, 'volume_facts', return_value=volume):
+                report = app.preflight(Path(temporary), host=self.facts(), full=False)
+                self.assertEqual(report['checks']['free_space']['passed'], passed)
+                self.assertEqual(report['checks']['free_space'].get('warning', False), warning)
+                self.assertTrue(report['checks']['location']['passed'])
+                self.assertTrue(report['checks']['location'].get('warning'))
+                if passed:
+                    self.assertNotIn('free_space', {row['code'] for row in report['blockers']})
+
     def test_english_internal_errors_become_russian_with_detail_kept(self):
         self.assertEqual(app.user_message(ValueError('Сначала выключи Windows.'), 'start'), 'Сначала выключи Windows.')
         with tempfile.TemporaryDirectory() as temporary:
@@ -746,6 +768,8 @@ class PortableAppTests(unittest.TestCase):
             saved = json.loads(reports[0].read_text(encoding='utf-8'))
             self.assertFalse(saved['ok'])
             self.assertTrue(saved['blockers'])
+            self.assertEqual(saved['action_id'], reply['action_id'])
+            self.assertRegex(saved['action_id'], r'\A[a-f0-9]{32}\Z')
             self.assertNotIn('fixture-do-not-log', reports[0].read_text())
             self.assertNotIn('root', saved)
 

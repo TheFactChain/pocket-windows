@@ -6,7 +6,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runtime_config import PYTHON
+from runtime_config import PYTHON, updater_work_name
 import app_update_v2 as update
 import release_portable as release
 from file_snapshot import locked_read, remove_owned_file
@@ -200,7 +200,7 @@ def _scan(target, excluded=()):
                 journals.setdefault(name, journal)
                 if journal['phase'] not in FINISHED:
                     active.add(name)
-            elif re.fullmatch(r'app-updater-[a-f0-9]{32}', name):
+            elif updater_work_name(name):
                 _plain(path)
                 _plain(path/'index.json')
                 if not (path/'index.json').exists():
@@ -345,10 +345,10 @@ def _ephemeral(root):
 def _protected_ephemeral(target, journals, names):
     protected = set()
     for journal in journals:
-        for key, pattern in (('prepared', '[a-f0-9]{32}'), ('tools', r'app-updater-[a-f0-9]{32}')):
+        for key in ('prepared', 'tools'):
             if key in journal:
                 name = journal[key]
-                if type(name) is not str or not re.fullmatch(pattern, name):
+                if not (updater_work_name(name) if key == 'tools' else type(name) is str and re.fullmatch('[a-f0-9]{32}', name)):
                     raise ValueError('Unknown ephemeral journal reference')
                 protected.add(name)
     marker = target/'state/update-recovery.json'
@@ -363,7 +363,7 @@ def _protected_ephemeral(target, journals, names):
             if path.parent != target/'state':
                 raise ValueError('Legacy recovery toolkit is outside state')
             name = path.name
-        if type(name) is not str or not re.fullmatch(r'app-updater-[a-f0-9]{32}', name):
+        if not updater_work_name(name):
             raise ValueError('Unsafe recovery toolkit reference')
         protected.add(name)
     executable = release.absolute(sys.executable)
@@ -432,7 +432,7 @@ def cleanup(target, keep_transaction, allowed_probe=None):
                 trees[name] = tree
         ephemeral = {}
         for root in (target/'state').iterdir():
-            if re.fullmatch(r'([a-f0-9]{32}|app-updater-[a-f0-9]{32})', root.name):
+            if re.fullmatch('[a-f0-9]{32}', root.name) or updater_work_name(root.name):
                 # Unmarked UUID directories remain outside the protocol ownership boundary.
                 if re.fullmatch('[a-f0-9]{32}', root.name) and not (root/'prepared.json').exists():
                     continue

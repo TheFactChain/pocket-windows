@@ -17,7 +17,12 @@ internal static class ReleaseInfo
         return null;
     }
 }
-internal static class AppUpdate { internal static void Recover(string root) { throw new Exception("not used"); } internal static bool ValidProbe(string root, string nonce) { return false; } }
+internal static class AppUpdate
+{
+    internal static void Recover(string root) { throw new Exception("not used"); }
+    internal static bool ValidProbe(string root, string nonce) { return false; }
+    internal static bool UpdaterImage(string root, string image) { return false; }
+}
 
 namespace WindowsClaude.Launcher
 {

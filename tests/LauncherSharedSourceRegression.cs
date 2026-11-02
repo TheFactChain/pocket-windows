@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 internal static class LauncherSharedSourceRegression
@@ -10,6 +12,28 @@ internal static class LauncherSharedSourceRegression
     {
         try
         {
+            var unavailable = Bridge.RunAsync(args[0], "test-profile", new { password = "C9-PAYLOAD-SECRET" }).GetAwaiter().GetResult();
+            string actionId = Convert.ToString(unavailable["action_id"]);
+            Assert(Regex.IsMatch(actionId, "^[0-9a-f]{32}$"), "local kit failure keeps a generated operation ID");
+            string events = File.ReadAllText(Path.Combine(Bridge.Root, "logs", "events.jsonl"));
+            Assert(events.Contains(actionId) && events.Contains("action_started") && events.Contains("action_finished"), "operation lifecycle uses the same ID");
+            Assert(!events.Contains("C9-PAYLOAD-SECRET"), "operation history never includes payload secrets");
+            string scripts = Path.Combine(args[0], "scripts");
+            Directory.CreateDirectory(scripts);
+            File.WriteAllText(Path.Combine(scripts, "Prepare-Host.ps1"),
+                "@{ok=$false;code='feature_missing';child_action_id=$env:POCKET_WINDOWS_ACTION_ID} | ConvertTo-Json -Compress");
+            var helper = Bridge.RunAsync(args[0], "prepare-host", null).GetAwaiter().GetResult();
+            Assert(Convert.ToString(helper["action_id"]) == Convert.ToString(helper["child_action_id"]), "PowerShell inherits the operation ID without a command line argument");
+            var late = new TaskCompletionSource<Dictionary<string, object>>();
+            var replyType = typeof(Bridge).GetNestedType("PendingReply", BindingFlags.NonPublic);
+            var lateUnknown = (Dictionary<string, object>)Activator.CreateInstance(replyType,
+                BindingFlags.Instance | BindingFlags.NonPublic, null,
+                new object[] { Bridge.Unknown("Операция продолжается", "timeout"), late.Task }, null);
+            var correlated = Bridge.CompleteActionReply(lateUnknown, "start", actionId, false);
+            Assert(Convert.ToString(correlated["action_id"]) == actionId, "pending response retains action ID");
+            late.SetResult(new Dictionary<string, object> { { "ok", true } });
+            Assert(Convert.ToString(Bridge.PendingOperation(correlated).GetAwaiter().GetResult()["action_id"]) == actionId,
+                "settled response retains its original action ID");
             foreach (string code in new[] { "ready", "restart_required", "uac_cancelled", "outcome_unknown", "unsupported_host", "unsafe_path",
                 "dism_failed", "feature_unavailable", "invalid_result", "error", "feature_query_failed", "feature_missing", "source_missing",
                 "download_failed", "access_denied", "hypervisor_disabled", "virtualization_unavailable", "hypervisor_unavailable", "servicing_busy", "feature_pending", "future_code" })

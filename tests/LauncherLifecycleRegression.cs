@@ -118,6 +118,25 @@ internal static class LauncherLifecycleRegression
             Set(brokenWindow, "updateOffer", new AppUpdate.Offer { Id = "2026.10.27.1", V2 = true }); Call(brokenWindow, "ShowUpdateOffer");
             Assert(!(bool)Field(brokenWindow, "outcomeUnknown") && ((Button)Field(brokenWindow, "InstallUpdateButton")).IsEnabled, "Broken Python during initial diagnosis does not block independent update bootstrap");
             var window = Window();
+            var friendly = typeof(MainWindow).GetMethod("Friendly", BindingFlags.Static | BindingFlags.NonPublic);
+            foreach (string code in new[] { "test_failed", "runtime_error" })
+            {
+                var adviceFailure = new Dictionary<string, object> { { "ok", false }, { "code", code }, { "message", "Не удалось подключиться" }, { "advice", "Проверь подключение и повтори." } };
+                Assert(Convert.ToString(friendly.Invoke(null, new object[] { adviceFailure })).Contains("Проверь подключение и повтори."), "start and connection failures show backend advice");
+            }
+            var adviceCheck = new Dictionary<string, object> { { "passed", false }, { "title", "Подключение" }, { "detail", "Причина. Проверь сеть." }, { "advice", "Проверь сеть." } };
+            var adviceReport = Report(); adviceReport["checks"] = new Dictionary<string, object> { { "connection", adviceCheck } }; adviceReport["ok"] = false;
+            Call(window, "Display", adviceReport);
+            string adviceText = (string)Field(window, "reportText");
+            Assert(adviceText.Contains("Проверь сеть.") && adviceText.IndexOf("Проверь сеть.") == adviceText.LastIndexOf("Проверь сеть."), "check advice already in detail is not duplicated");
+            adviceCheck["detail"] = "Причина.";
+            Call(window, "Display", adviceReport);
+            Assert(((string)Field(window, "reportText")).Contains("Проверь сеть."), "failed check displays structured advice missing from detail");
+            adviceCheck["passed"] = true; adviceCheck["warning"] = true; adviceReport["ok"] = true;
+            Call(window, "Display", adviceReport);
+            Assert((bool)Field(window, "ready") && ((TextBlock)Field(window, "DiagnosticSummary")).Text.Contains("предупреждение"), "passed warning is visible and never blocks start");
+            Assert(((StackPanel)Field(window, "CheckCards")).Children.OfType<DockPanel>().Any(), "warning detail is shown without opening passed checks");
+            window = Window();
             var hostRestart = Report(); hostRestart["ok"] = false;
             var hostCard = new Dictionary<string, object> { { "passed", false }, { "title", "Нужна перезагрузка ПК" },
                 { "detail", "Компонент ожидает перезагрузки." }, { "action", "retry" }, { "action_label", "Проверить состояние" } };

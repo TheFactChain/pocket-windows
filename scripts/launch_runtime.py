@@ -1303,16 +1303,17 @@ def normal_log_descriptors(root):
         try:
             path = safe_receipt_path(root, path)
             report = read_json(path)
-            if (report.get('normal_runtime') is not True or report.get('schema') != 1
-                    or not same_path(report.get('project', ''), root)):
+            if report.get('normal_runtime') is not True or report.get('schema') != 1:
+                continue
+            project = Path(report['project'])
+            if not project.is_absolute() or '..' in project.parts:
                 continue
             writers = report.get('writers', [])
-            valid = (isinstance(writers, list) and all(valid_controller(root, writer)
-                     or (isinstance(writer, dict) and type(writer.get('pid')) is int and writer['pid'] > 0
-                         and type(writer.get('created_filetime')) is int and writer['created_filetime'] > 0
-                         and same_path(writer.get('image', ''), engine_path(root))) for writer in writers))
+            valid = (isinstance(writers, list) and all(valid_controller(project, writer)
+                     or valid_vm_identity(project, writer) for writer in writers))
             descriptors.append({'directory': path.parent.name, 'normal': True,
-                'exited': bool(valid and report.get('writers_complete') is True and report.get('phase') in ('stopped', 'error')),
+                'exited': bool(valid and report.get('writers_complete') is True
+                               and (report.get('phase') in ('stopped', 'error') or not same_path(project, root))),
                 'processes': writers if valid else []})
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             continue
@@ -1323,7 +1324,13 @@ def prepare_log_budget(root):
     from runtime_logs import prune_logs, MAX_LOG_BYTES, NORMAL_PAIR_RESERVE, EVENTS_RESERVE
     from profile_store import _pinned_directory
     def gone(identity):
-        return not same_identity(identity, process_identity(identity['pid']))
+        current = process_identity(identity['pid'])
+        if current is None:
+            return True
+        if (not isinstance(current, dict) or current.get('pid') != identity['pid']
+                or type(current.get('created_filetime')) is not int or current['created_filetime'] <= 0):
+            raise RuntimeError('Process lifetime could not be confirmed')
+        return current['created_filetime'] != identity['created_filetime']
     report = prune_logs(root, normal_log_descriptors(root), process_gone=gone,
                         pin_directory=lambda path: _pinned_directory(path, create=False),
                         budget_bytes=MAX_LOG_BYTES-NORMAL_PAIR_RESERVE-EVENTS_RESERVE)

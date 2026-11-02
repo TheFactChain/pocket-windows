@@ -171,12 +171,14 @@ Save your work inside Windows and end the session with **«Выключить Wi
 | --- | --- |
 | System | Windows 11 x64 and .NET Framework 4.8 |
 | Virtualization | Enabled in BIOS/UEFI, with Windows Hypervisor Platform available |
-| Available RAM | **6 GiB free** at the default settings: 4 GiB for Windows, 1 GiB for the gateway and 1 GiB of headroom |
-| Space after extraction | About **18.1 GB** plus **at least another 2 GiB free** to start |
+| Available RAM | **5 GiB free** on PCs with up to 8 GiB RAM; **6–10 GiB free** with automatic settings on larger PCs |
+| Space after extraction | About **18.1 GB** plus **at least another 5 GiB free** to start; **10 GiB** of headroom is recommended |
 | Download and extraction | Around **40 GB free** is recommended if you keep the downloaded ZIP |
 | Network | Internet access and a working server or proxy of a supported type |
 
-The memory requirement is recalculated when you change the allocated memory. Disk usage grows as you add data to Windows.
+A new bundle chooses memory and CPU settings for the PC: 4 GiB for Windows, or 8 GiB on PCs with at least 24 GiB RAM. Manually saved values are preserved. The memory requirement is recalculated when you change the allocated memory. Disk usage grows as you add data to Windows.
+
+On exFAT, fully shut down the guest Windows before disconnecting the drive. Extract to a short path such as `E:\Pocket Windows`: if the system cannot support the required path length, the update stops with guidance before changing application files.
 
 ## Frequently asked questions
 

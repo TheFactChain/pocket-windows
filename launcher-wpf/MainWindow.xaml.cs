@@ -379,10 +379,6 @@ namespace WindowsClaude.Launcher
             if (!BeginOperation(action)) return false;
             if (selectDiagnostics) Navigate(AppPage.Diagnostics);
             Dictionary<string, object> completed = null;
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            // Diagnostics run every few seconds; only actions the user starts belong in the history.
-            bool logged = action != "diagnose" && action != "status" && action != "get-settings";
-            if (logged) Bridge.Event("action_started", new Dictionary<string, object> { { "action", action } });
             try
             {
                 completed = await Run(action, payload);
@@ -408,9 +404,6 @@ namespace WindowsClaude.Launcher
             }
             finally
             {
-                if (logged) Bridge.Event("action_finished", new Dictionary<string, object> { { "action", action }, { "result", Bridge.Ok(completed) ? "ok" : "failed" },
-                    { "result_code", Text(completed, "code", null) }, { "message", Bridge.Ok(completed) ? null : Bridge.Message(completed) },
-                    { "outcome_unknown", Flag(completed, "outcome_unknown") ? (object)true : null }, { "duration_ms", watch.ElapsedMilliseconds } });
                 if (!closing)
                 {
                     Busy(false);
@@ -463,8 +456,14 @@ namespace WindowsClaude.Launcher
             int lineEnd = message.IndexOf('\n'); if (lineEnd >= 0) message = message.Substring(0, lineEnd).TrimEnd();
             string code = Text(result, "code", "");
             if (code == "runtime_error" || code == "supervisor_exited")
-                return "Запуск Windows не подтверждён. Открой «Проверка» и нажми «Сообщить о проблеме»: журналы приложатся сами.";
-            return message;
+                message = "Запуск Windows не подтверждён. Открой «Проверка» и нажми «Сообщить о проблеме»: журналы приложатся сами.";
+            return WithAdvice(message, result);
+        }
+
+        static string WithAdvice(string detail, Dictionary<string, object> result)
+        {
+            string advice = Text(result, "advice", "").Trim();
+            return advice.Length == 0 || detail.Contains(advice) ? detail : (detail + " " + advice).Trim();
         }
 
         async void OnStart(object sender, RoutedEventArgs e)
@@ -864,6 +863,7 @@ namespace WindowsClaude.Launcher
                 {
                     var check = item.Value as Dictionary<string, object>; if (check == null) continue;
                     var row = new Dictionary<string, object>(check); if (!row.ContainsKey("title")) row["title"] = item.Key;
+                    row["detail"] = WithAdvice(Text(row, "detail", ""), row);
                     if (PackageChecks.Contains(item.Key)) package.Add(row); else checks.Add(row);
                 }
             // Everything ships inside the ZIP, so its parts are one row: "the program's files", fine or damaged.
@@ -879,7 +879,7 @@ namespace WindowsClaude.Launcher
             else if (result != null && result.ContainsKey("blockers") && result["blockers"] is IEnumerable)
                 foreach (var blocker in ((IEnumerable)result["blockers"]).Cast<object>().OfType<Dictionary<string, object>>())
                 {
-                    var row = new Dictionary<string, object>(blocker); row["passed"] = false; checks.Add(row);
+                    var row = new Dictionary<string, object>(blocker); row["passed"] = false; row["detail"] = WithAdvice(Text(row, "detail", ""), row); checks.Add(row);
                 }
             return checks.OrderBy(item => Flag(item, "passed") ? 2 : Flag(item, "setup_required") ? 1 : 0).ToList();
         }
@@ -948,14 +948,15 @@ namespace WindowsClaude.Launcher
             string launchReceipt = operationResult != null && !Bridge.Ok(operationResult) && !runtimeActive ? Text(operationResult, "receipt", "") : "";
             if (launchReceipt.Length > 0) checks.Insert(0, new Dictionary<string, object> { { "passed", false },
                 { "title", "Последний запуск не подтверждён" },
-                { "detail", "Причина записана в журнал. Отправь отчёт, журналы приложатся сами." }, { "action", "report" }, { "action_label", "Сообщить о проблеме" } });
+                { "detail", WithAdvice("Причина записана в журнал. Отправь отчёт, журналы приложатся сами.", operationResult) }, { "action", "report" }, { "action_label", "Сообщить о проблеме" } });
             if (clipboardState == "failed" || clipboardState == "unconfirmed") checks.Add(new Dictionary<string, object> { { "passed", false },
                 { "title", "Общий буфер обмена недоступен" }, { "detail", clipboardDetail } });
             bool setupRequired = checks.Any(item => !Flag(item, "passed") && Flag(item, "setup_required"));
             int failed = checks.Count(item => !Flag(item, "passed") && !Flag(item, "setup_required"));
-            ApplyCheckState(checks.Count == 0 ? 0 : failed > 0 ? 3 : setupRequired ? 2 : 1);
-            DiagnosticSummary.Text = checks.Count == 0 ? "Не выполнялась" : failed == 0 ? (setupRequired ? "Нужна настройка" : "Всё в порядке") : failed == 1 ? "1 проблема" : failed + (failed < 5 ? " проблемы" : " проблем");
-            ChecksHeroTitle.Text = failed > 0 ? DiagnosticSummary.Text : checks.Count == 0 ? "Проверка не выполнялась" : setupRequired ? "Нужна настройка" : "Всё в порядке";
+            int warnings = checks.Count(item => Flag(item, "passed") && Flag(item, "warning"));
+            ApplyCheckState(checks.Count == 0 ? 0 : failed > 0 || warnings > 0 ? 3 : setupRequired ? 2 : 1);
+            DiagnosticSummary.Text = checks.Count == 0 ? "Не выполнялась" : failed == 0 ? (setupRequired ? "Нужна настройка" : warnings > 0 ? warnings == 1 ? "1 предупреждение" : "Предупреждений: " + warnings : "Всё в порядке") : failed == 1 ? "1 проблема" : failed + (failed < 5 ? " проблемы" : " проблем");
+            ChecksHeroTitle.Text = failed > 0 || warnings > 0 ? DiagnosticSummary.Text : checks.Count == 0 ? "Проверка не выполнялась" : setupRequired ? "Нужна настройка" : "Всё в порядке";
             ChecksHeroDetail.Text = checks.Count == 0 ? "ПК и комплект" : setupRequired && failed == 0 ? "Добавь или выбери подключение для запуска Windows." : checks.All(item => !Flag(item, "passed")) ? "Остальное проверится после исправления" : "Пройдено " + checks.Count(item => Flag(item, "passed")) + " из " + checks.Count;
 
             Dictionary<string, object> blocker = null;
@@ -1009,10 +1010,10 @@ namespace WindowsClaude.Launcher
             NetworkText.Text = warning; Show(NetworkText, warning.Length > 0);
 
             RenderChecks(checks, Bridge.Message(result));
-            var lines = checks.Select(item => (Flag(item, "passed") ? "Готово: " : Flag(item, "setup_required") ? "Настройка: " : "Нужно исправить: ") + Text(item, "title", "Проверка") + Environment.NewLine + Text(item, "detail", "")).ToList();
+            var lines = checks.Select(item => (Flag(item, "warning") ? "Предупреждение: " : Flag(item, "passed") ? "Готово: " : Flag(item, "setup_required") ? "Настройка: " : "Нужно исправить: ") + Text(item, "title", "Проверка") + Environment.NewLine + Text(item, "detail", "")).ToList();
             if (checks.Count == 0) lines.Add(Bridge.Message(result));
             if (operationResult != null && !Bridge.Ok(operationResult))
-                lines.Insert(0, Bridge.Message(operationResult) + Environment.NewLine + Text(operationResult, "detail", ""));
+                lines.Insert(0, WithAdvice(Bridge.Message(operationResult) + Environment.NewLine + Text(operationResult, "detail", ""), operationResult));
             if (warning.Length > 0) lines.Add(warning);
             if (clipboardState != "off") lines.Add("Общий буфер обмена: " + clipboardDetail + Environment.NewLine + Text(clipboard, "code", ""));
             string reportPath = Text(report, "diagnostic_report", "");
@@ -1029,13 +1030,13 @@ namespace WindowsClaude.Launcher
         void RenderChecks(List<Dictionary<string, object>> checks, string message)
         {
             shownChecks = checks; shownMessage = message;
-            string signature = new JavaScriptSerializer().Serialize(checks.Select(item => new object[] { Flag(item, "passed"), Flag(item, "setup_required"), Text(item, "title", ""), Text(item, "detail", ""), Text(item, "action_label", "") }).ToArray()) + message + showPassed;
+            string signature = new JavaScriptSerializer().Serialize(checks.Select(item => new object[] { Flag(item, "passed"), Flag(item, "warning"), Flag(item, "setup_required"), Text(item, "title", ""), Text(item, "detail", ""), Text(item, "action_label", "") }).ToArray()) + message + showPassed;
             if (signature == displayedChecks) return;
             displayedChecks = signature; CheckCards.Children.Clear(); checkActions.Clear();
             // The page never scrolls: problems come first with their own action, passed checks
             // take the place of the problems on request, or show at once when nothing is wrong.
-            var passed = checks.Where(item => Flag(item, "passed")).ToList();
-            var problems = checks.Where(item => !Flag(item, "passed")).ToList();
+            var passed = checks.Where(item => Flag(item, "passed") && !Flag(item, "warning")).ToList();
+            var problems = checks.Where(item => !Flag(item, "passed") || Flag(item, "warning")).ToList();
             if (problems.Count == 0 || showPassed)
             {
                 // Two columns of one-line rows hold every check (13 at most) with short titles and results.
@@ -1051,7 +1052,7 @@ namespace WindowsClaude.Launcher
             }
             // The header line doubles as the switch, so the list keeps its full height for problems.
             bool canToggle = problems.Count > 0 && passed.Count > 0;
-            PassedToggle.Content = showPassed ? "Показать проблемы" : "Пройдено " + passed.Count + " из " + checks.Count;
+            PassedToggle.Content = showPassed ? "Показать проблемы и предупреждения" : "Пройдено " + checks.Count(item => Flag(item, "passed")) + " из " + checks.Count;
             PassedToggle.ToolTip = showPassed ? null : "Показать пройденные проверки";
             Show(PassedToggle, canToggle); Show(ChecksHeroDetail, !canToggle);
             if (checks.Count == 0) CheckCards.Children.Add(new TextBlock { Text = message, Style = (Style)FindResource("Caption"), Margin = new Thickness(16, 6, 16, 10) });
@@ -1674,7 +1675,7 @@ namespace WindowsClaude.Launcher
                     if (!closing) Display(check);
                     if (!settingsDirty) SettingsNote.Text = "";
                 }
-                else { SettingsNote.Text = Bridge.Message(completed); SettingsNote.Foreground = Red; SetOperation(Bridge.Message(completed)); if (Flag(completed, "outcome_unknown")) TrackUnknownOutcome(completed); }
+                else { SettingsNote.Text = Friendly(completed); SettingsNote.Foreground = Red; SetOperation(Friendly(completed)); if (Flag(completed, "outcome_unknown")) TrackUnknownOutcome(completed); }
                 return Bridge.Ok(completed);
             }
             catch (Exception) { FailedAction("save-settings", completed); SettingsNote.Text = Bridge.Message(operationResult); SettingsNote.Foreground = Red; return false; }
@@ -1691,8 +1692,8 @@ namespace WindowsClaude.Launcher
             {
                 result = await Run(action, payload);
                 if (closing) return result;
-                operationResult = result; SetOperation(Bridge.Message(result));
-                if (!Bridge.Ok(result)) { ProfileErrorText(Bridge.Message(result)); if (Flag(result, "outcome_unknown")) TrackUnknownOutcome(result); return result; }
+                operationResult = result; SetOperation(Friendly(result));
+                if (!Bridge.Ok(result)) { ProfileErrorText(Friendly(result)); if (Flag(result, "outcome_unknown")) TrackUnknownOutcome(result); return result; }
                 ProfileErrorText("");
                 if (action == "list-profiles" || action == "get-profile-view") SetOperation("");
                 if (result.ContainsKey("profile")) LoadProfileView(Child(result, "profile"));
@@ -1703,7 +1704,7 @@ namespace WindowsClaude.Launcher
                     if (Bridge.Ok(list)) { profilesLoaded = true; LoadProfileList(list["profiles"]); }
                     var status = await Run("status", null);
                     if (status != null && status.ContainsKey("checks")) Display(status);
-                    SetOperation(Bridge.Message(result));
+                    SetOperation(Friendly(result));
                 }
                 else if (action == "test-profile") ProfileStateText.Text = Flag(result, "verified") ? "Проверка пройдена: сервер отвечает." : "Проверка не подтверждена. Подробности в разделе «Проверка».";
                 return result;
@@ -1713,7 +1714,7 @@ namespace WindowsClaude.Launcher
                 if (result != null && Bridge.Ok(result)) { ProfileErrorText("Изменение сохранено, но состояние не обновилось. Нажми «Проверить снова»."); return result; }
                 result = action == "list-profiles" || action == "get-profile-view" ? Bridge.Failure("Не удалось загрузить подключения. Проверь компоненты и повтори.")
                     : Bridge.Unknown("Исход действия с подключением неизвестен. Сначала нажми «Проверить снова».", "profile_operation_failed");
-                if (!closing) { operationResult = result; SetOperation(Bridge.Message(result)); if (Flag(result, "outcome_unknown")) TrackUnknownOutcome(result); ProfileErrorText(Bridge.Message(result)); }
+                if (!closing) { operationResult = result; SetOperation(Friendly(result)); if (Flag(result, "outcome_unknown")) TrackUnknownOutcome(result); ProfileErrorText(Friendly(result)); }
                 return result;
             }
             finally { if (!closing) Busy(false); }

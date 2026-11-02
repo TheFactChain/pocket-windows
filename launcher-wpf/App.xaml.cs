@@ -136,13 +136,12 @@ namespace WindowsClaude.Launcher
             }
         }
 
-        // The updater runs its own Python from state\app-updater-<id>; its presence means an update is in progress.
+        // The updater runs its own Python from a strictly named directory in state.
         static bool UpdaterRunning(string root)
         {
-            string prefix = Path.Combine(Path.GetFullPath(root), "state", "app-updater-");
             foreach (var process in System.Diagnostics.Process.GetProcessesByName("python"))
             {
-                try { if (process.MainModule.FileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true; }
+                try { if (AppUpdate.UpdaterImage(root, process.MainModule.FileName)) return true; }
                 catch (Exception) { }  // another user's or a protected process: not ours
                 finally { process.Dispose(); }
             }

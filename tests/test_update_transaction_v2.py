@@ -1,6 +1,7 @@
 """Provisional installs must prove the new app or restore the previous files."""
 import hashlib
 import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -98,6 +99,40 @@ class UpdateTransactionTests(unittest.TestCase):
         stage = self.target / 'state' / uuid.uuid4().hex
         parts.prepare(result['index'], result['index_sha256'], self.target, stage, offline=True)
         return stage, result['index_sha256']
+
+    def long_target(self):
+        if os.name != 'nt' or not release.long_paths_enabled():
+            self.skipTest('Real long-path update requires Windows long-path support')
+        prefix = 'Копия с пробелами '
+        target = self.base / (prefix + 'я' * (180 - len(str(self.base / prefix))))
+        self.assertEqual(len(str(target)), 180)
+        self.target.rename(target)
+        self.target = target
+
+    def test_real_v2_update_at_long_cyrillic_root(self):
+        self.long_target()
+        stage, digest = self.v2_stage()
+        with mock.patch.object(release, 'confirm_probe'):
+            result = release.apply_update(stage, self.target, probe=True, prepared_sha256=digest)
+        self.assertEqual((self.target / 'Launcher.exe').read_bytes(), (self.app / 'Launcher.exe').read_bytes())
+        self.assertEqual(release.read_json(Path(result['backup']) / 'journal.json')['phase'], 'committed')
+        self.assertTrue((self.target / 'state/components/current.json').is_file())
+        self.unchanged_private()
+
+    def test_real_v2_rollback_at_long_cyrillic_root(self):
+        self.long_target()
+        stage, digest = self.v2_stage()
+        def fail_probe(target, journal):
+            self.assertEqual((target / 'Launcher.exe').read_bytes(), (self.app / 'Launcher.exe').read_bytes())
+            self.unchanged_private()
+            raise TimeoutError('panel did not confirm')
+        with mock.patch.object(release, 'confirm_probe', side_effect=fail_probe):
+            with self.assertRaisesRegex(TimeoutError, 'did not confirm'):
+                release.apply_update(stage, self.target, probe=True, prepared_sha256=digest)
+        self.assertEqual((self.target / 'Launcher.exe').read_bytes(), self.old_launcher)
+        self.assertFalse((self.target / release.JOURNAL).exists())
+        self.assertEqual(release.read_json(next((self.target / 'state').glob('app-update-*/journal.json')))['phase'], 'rolled_back')
+        self.unchanged_private()
 
     def test_prepared_payload_installs_without_consuming_release_files(self):
         stage, digest = self.v2_stage()

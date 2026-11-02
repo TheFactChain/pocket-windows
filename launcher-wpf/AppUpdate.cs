@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -241,8 +242,7 @@ namespace WindowsClaude.Launcher
                 string targetRoot = CheckedRoot(root ?? Bridge.Root);
                 string state = Path.Combine(targetRoot, "state"); Directory.CreateDirectory(state);
                 if ((File.GetAttributes(targetRoot) & FileAttributes.ReparsePoint) != 0 || (File.GetAttributes(state) & FileAttributes.ReparsePoint) != 0) throw new IOException("Папка обновления оказалась ссылкой.");
-                string work = Path.Combine(state, "app-updater-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(work);
+                string work = NewWork(state);
                 package = new Package { Root = targetRoot, Work = work, Zip = Path.Combine(work, "app.zip"), Sha = sha.ToLowerInvariant(), Id = offer.Id };
                 AtomicJson(Path.Combine(work, "download.json"), new Dictionary<string, object> { { "schema", 1 }, { "release_id", package.Id }, { "sha256", package.Sha } });
                 var request = Open(offer.ZipUrl);
@@ -386,11 +386,10 @@ namespace WindowsClaude.Launcher
             string state = Path.Combine(root, "state");
             Directory.CreateDirectory(state);
             foreach (string path in new[] { root, state }) if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new IOException("Папка обновления оказалась ссылкой.");
-            var package = new Package { Root = root, Id = offer.Id, Tools = Path.Combine(state, "app-updater-" + Guid.NewGuid().ToString("N")) };
+            var package = new Package { Root = root, Id = offer.Id, Tools = NewWork(state) };
             package.Work = package.Tools;
             try
             {
-                Directory.CreateDirectory(package.Tools);
                 package.IndexSha = Digest(offer.IndexSha);
                 byte[] bytes = await ReadBytes(offer.IndexUrl, 16 * 1024 * 1024, cancel).ConfigureAwait(false);
                 using (var hash = SHA256.Create()) if (BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != package.IndexSha) throw new InvalidDataException("Индекс обновления повреждён.");
@@ -404,6 +403,7 @@ namespace WindowsClaude.Launcher
                     || toolkit == null || Str(toolkit, "url") != offer.ToolkitUrl || Number(toolkit, "bytes") != offer.ToolkitBytes
                     || !Regex.IsMatch(Str(toolkit, "sha256") ?? "", @"\A[a-f0-9]{64}\z")
                     || !index.ContainsKey("files") || !index.ContainsKey("chunks") || !index.ContainsKey("gateway")) throw new InvalidDataException("Индекс не соответствует выпуску.");
+                CheckIndexPaths(root, index);
                 string kitSha = Digest(offer.ToolkitSha);
                 if (kitSha != Str(toolkit, "sha256")) throw new InvalidDataException("Контрольные суммы обновлятора не совпали.");
                 var kitOffer = new Offer { Id = offer.Id, ZipUrl = offer.ToolkitUrl, Sha = kitSha, Bytes = offer.ToolkitBytes };
@@ -489,11 +489,12 @@ namespace WindowsClaude.Launcher
             using (var hash = SHA256.Create()) if (BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != sha) throw new InvalidDataException("Сохранённый каталог повреждён. Проверь обновления через интернет.");
             var release = Dict(index, "release");
             if (Number(index, "schema") != 2 || release == null || Str(release, "release_id") != Str(pointer, "release_id")) throw new InvalidDataException("Неверный каталог восстановления.");
+            CheckIndexPaths(root, index);
             string tools = await Task.Run(() => FindToolkit(root, release, cancel), cancel).ConfigureAwait(false);
-            var package = new Package { Root = root, Id = Str(release, "release_id"), Tools = tools, IndexSha = sha, Offline = true, PreserveTools = true, Work = Path.Combine(root, "state", "app-updater-" + Guid.NewGuid().ToString("N")) };
+            var package = new Package { Root = root, Id = Str(release, "release_id"), Tools = tools, IndexSha = sha, Offline = true, PreserveTools = true, Work = NewWork(Path.Combine(root, "state")) };
             try
             {
-                Directory.CreateDirectory(package.Work); package.Index = Path.Combine(package.Work, "index.json"); File.WriteAllBytes(package.Index, bytes);
+                package.Index = Path.Combine(package.Work, "index.json"); File.WriteAllBytes(package.Index, bytes);
                 var result = await RunV2Async(package, "plan", progress, cancel).ConfigureAwait(false);
                 package.DownloadBytes = Number(result, "download_bytes"); package.RequiredFreeBytes = Number(result, "required_free_bytes");
                 if (package.DownloadBytes != 0) throw new InvalidDataException("Сохранённых частей недостаточно для восстановления без интернета. Проверь обновления и явно выбери загрузку.");
@@ -509,7 +510,7 @@ namespace WindowsClaude.Launcher
             var candidates = new List<string>();
             try { candidates.Add(RecoveryWork(root)); } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { }
             foreach (string path in Directory.EnumerateDirectories(state).Take(1024))
-                if (Regex.IsMatch(Path.GetFileName(path), @"\Aapp-updater-[a-f0-9]{32}\z") && !candidates.Contains(path) && candidates.Count < 128) candidates.Add(path);
+                if (UpdaterWorkName(Path.GetFileName(path)) && !candidates.Contains(path) && candidates.Count < 128) candidates.Add(path);
             foreach (string tools in candidates)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -551,9 +552,65 @@ namespace WindowsClaude.Launcher
 
         static string CheckedRoot(string root)
         {
-            CheckUpdatePath(Path.Combine(root, "state", "app-updater-" + new string('0', 32), "toolkit-manifest.json"));
+            // The installed-Python fallback includes ensurepip, deeper than the minimal v2 toolkit.
+            CheckUpdatePath(Path.Combine(root, "state", "u-" + new string('0', 16), "py", "Lib", "ensurepip", "_bundled", "pip-25.0.1-py3-none-any.whl"));
+            CheckPythonPaths(root, Enumerable.Empty<string>(), PythonLongPathsEnabled());
             return Path.GetFullPath(root);
         }
+
+        static bool PythonLongPathsEnabled()
+        {
+            try
+            {
+                return Object.Equals(Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem", "LongPathsEnabled", null), 1);
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
+
+        static void CheckPythonPaths(string root, IEnumerable<string> names, bool longPaths)
+        {
+            if (longPaths) return;
+            string transaction = Path.Combine(root, "state", "app-update-" + new string('0', 32));
+            CheckUpdatePath(Path.Combine(transaction, "generated", "state", "components", "catalogs", new string('0', 64) + ".json"));
+            foreach (string name in names)
+                foreach (string side in new[] { "new", "old" }) CheckUpdatePath(Path.Combine(transaction, side, name.Replace('/', Path.DirectorySeparatorChar)));
+        }
+
+        static void CheckIndexPaths(string root, Dictionary<string, object> index)
+        {
+            bool longPaths = PythonLongPathsEnabled();
+            if (longPaths) return;
+            object files;
+            if (index.TryGetValue("files", out files) && files is IEnumerable)
+                CheckPythonPaths(root, ((IEnumerable)files).Cast<object>().OfType<Dictionary<string, object>>().Select(row => Str(row, "path") ?? ""), false);
+        }
+
+        internal static bool UpdaterWorkName(string name)
+        { return name != null && Regex.IsMatch(name, @"\A(?:u-[a-f0-9]{16}|app-updater-[a-f0-9]{32})\z"); }
+
+        internal static bool UpdaterImage(string root, string image)
+        {
+            string py = Path.GetDirectoryName(image), tools = Path.GetDirectoryName(py);
+            return String.Equals(Path.GetFileName(image), "python.exe", StringComparison.OrdinalIgnoreCase)
+                && String.Equals(Path.GetFileName(py), "py", StringComparison.OrdinalIgnoreCase)
+                && UpdaterWorkName(Path.GetFileName(tools))
+                && String.Equals(Path.GetDirectoryName(tools), Path.Combine(Path.GetFullPath(root), "state"), StringComparison.OrdinalIgnoreCase);
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateDirectory(string path, IntPtr security);
+
+        static string AllocateWork(string path)
+        {
+            CheckUpdatePath(Path.Combine(path, "download.json"));
+            if (!CreateDirectory(path, IntPtr.Zero)) throw new IOException("Не удалось создать отдельную папку обновления.", new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+            return path;
+        }
+
+        static string NewWork(string state)
+        { return AllocateWork(Path.Combine(state, "u-" + Guid.NewGuid().ToString("N").Substring(0, 16))); }
 
         internal static bool HasV2Catalog(string root)
         {
@@ -630,15 +687,20 @@ namespace WindowsClaude.Launcher
 
         internal static void AtomicJson(string path, object value)
         {
-            CheckUpdatePath(path);
-            string temporary = Path.Combine(Path.GetDirectoryName(path), ".wcp-" + Guid.NewGuid().ToString("N") + ".tmp");
+            WriteAtomicJson(path, value, Path.Combine(Path.GetDirectoryName(path), "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".t"));
+        }
+
+        static void WriteAtomicJson(string path, object value, string temporary)
+        {
+            CheckUpdatePath(path); CheckUpdatePath(temporary);
+            bool created = false;
             try
             {
                 byte[] bytes = new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(value));
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { created = true; stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
                 if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);
             }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            finally { if (created && File.Exists(temporary)) File.Delete(temporary); }
         }
 
         internal static bool ValidProbe(string root, string nonce)
@@ -735,10 +797,13 @@ namespace WindowsClaude.Launcher
 
         internal static async Task PrepareAsync(string root, Package package, CancellationToken cancel)
         {
-            package.Root = Path.GetFullPath(root).TrimEnd('\\');
+            package.Root = CheckedRoot(root).TrimEnd('\\');
+            if (!PythonLongPathsEnabled())
+                using (var archive = ZipFile.OpenRead(package.Zip))
+                    CheckPythonPaths(package.Root, archive.Entries.Where(entry => entry.FullName.StartsWith("app/", StringComparison.Ordinal) && !entry.FullName.EndsWith("/", StringComparison.Ordinal)).Select(entry => entry.FullName.Substring(4)), false);
             if (package.Tools == null)
             {
-            package.Tools = Path.Combine(package.Root, "state", "app-updater-" + Guid.NewGuid().ToString("N"));
+            package.Tools = NewWork(Path.Combine(package.Root, "state"));
             await Task.Run(delegate
             {
                 Copy(Path.Combine(root, Bridge.PythonDir), Path.Combine(package.Tools, "py"), cancel);
@@ -806,14 +871,18 @@ namespace WindowsClaude.Launcher
                 throw new InvalidDataException("Неизвестная запись восстановления.");
             if (schema == null || (int)schema == 1)
             {
-                if (!Path.IsPathRooted(name) || !String.Equals(Path.GetFullPath(name), name, StringComparison.OrdinalIgnoreCase)
-                    || !String.Equals(Path.GetFileName(Path.GetDirectoryName(name)), "state", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Запись восстановления повреждена.");
-                if (!String.Equals(name, Path.Combine(Path.GetFullPath(root), "state", Path.GetFileName(name)), StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Папка перенесена, а сохранённый обновлятор относится к старой версии. Для восстановления нужен полный комплект новой версии в отдельной папке. Сохрани папку state.");
-                name = Path.GetFileName(name);
+                try
+                {
+                    if (!Path.IsPathRooted(name) || !String.Equals(Path.GetFullPath(name), name, StringComparison.OrdinalIgnoreCase)
+                        || !String.Equals(Path.GetFileName(Path.GetDirectoryName(name)), "state", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Запись восстановления повреждена.");
+                    if (!String.Equals(name, Path.Combine(Path.GetFullPath(root), "state", Path.GetFileName(name)), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Папка перенесена, а сохранённый обновлятор относится к старой версии. Для восстановления нужен полный комплект новой версии в отдельной папке. Сохрани папку state.");
+                    name = Path.GetFileName(name);
+                }
+                catch (ArgumentException error) { throw new InvalidDataException("Запись восстановления повреждена.", error); }
             }
-            if (!Regex.IsMatch(name, @"\Aapp-updater-[a-f0-9]{32}\z"))
+            if (!UpdaterWorkName(name))
                 throw new InvalidDataException("Запись восстановления повреждена.");
             string work = Path.Combine(Path.GetFullPath(root), "state", name);
             string script = Path.Combine(work, "scripts", "release_portable.py");
@@ -837,12 +906,14 @@ namespace WindowsClaude.Launcher
         {
             cancel.ThrowIfCancellationRequested();
             if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) throw new IOException("Компонент программы оказался ссылкой.");
+            CheckUpdatePath(Path.Combine(target, "_"));
             Directory.CreateDirectory(target);
             foreach (string file in Directory.GetFiles(source))
             {
                 cancel.ThrowIfCancellationRequested();
                 if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new IOException("Файл программы оказался ссылкой.");
-                File.Copy(file, Path.Combine(target, Path.GetFileName(file)), false);
+                string destination = Path.Combine(target, Path.GetFileName(file)); CheckUpdatePath(destination);
+                File.Copy(file, destination, false);
             }
             foreach (string folder in Directory.GetDirectories(source)) Copy(folder, Path.Combine(target, Path.GetFileName(folder)), cancel);
         }
@@ -857,7 +928,7 @@ namespace WindowsClaude.Launcher
         static bool IsTools(string root, string path)
         {
             return String.Equals(Path.GetDirectoryName(path), Path.Combine(Path.GetFullPath(root), "state"), StringComparison.OrdinalIgnoreCase)
-                && Regex.IsMatch(Path.GetFileName(path), @"\Aapp-updater-[a-f0-9]{32}\z")
+                && UpdaterWorkName(Path.GetFileName(path))
                 && (File.GetAttributes(root) & FileAttributes.ReparsePoint) == 0
                 && (File.GetAttributes(Path.GetDirectoryName(path)) & FileAttributes.ReparsePoint) == 0
                 && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;

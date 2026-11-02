@@ -22,7 +22,7 @@ from advice import tip
 import windows_guest_settings as windows_settings
 import host_file_sharing as file_sharing
 import launch_runtime as runtime
-from runtime_config import (DEFAULTS, VIEWER_DEFAULTS, load_settings, validate_settings,
+from runtime_config import (DEFAULTS, VIEWER_DEFAULTS, host_resources, load_settings, validate_settings,
                             load_viewer_settings, validate_viewer_settings)
 from connection_profile import import_profile_uri
 from profile_store import ProfileStore, StoreBusy, StoreError, SecretsUnavailable, _pinned_directory, _plain
@@ -72,17 +72,9 @@ def host_facts():
              'windows_11': False, 'firmware_enabled': None, 'boot_id': None,
              'whpx': False, 'ram_total_mib': 0, 'ram_available_mib': 0,
              'logical_processors': os.cpu_count() or 1, 'admin': False}
+    facts.update(host_resources())
     if os.name != 'nt':
         return facts
-
-    class MemoryStatus(ctypes.Structure):
-        _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD),
-                    *[(name, ctypes.c_ulonglong) for name in (
-                        'total', 'available', 'page_total', 'page_available',
-                        'virtual_total', 'virtual_available', 'extended_available')]]
-
-    memory = MemoryStatus()
-    memory.length = ctypes.sizeof(memory)
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     version = sys.getwindowsversion()
     facts['windows_11'] = version.major == 10 and version.build >= 22000 and version.product_type == 1
@@ -111,11 +103,6 @@ def host_facts():
     kernel.IsWow64Process2.restype = wintypes.BOOL
     if kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(machine), ctypes.byref(native)):
         facts['x64'] = native.value == 0x8664 and sys.maxsize > 2 ** 32
-    kernel.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MemoryStatus)]
-    kernel.GlobalMemoryStatusEx.restype = wintypes.BOOL
-    if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)):
-        facts.update(ram_total_mib=memory.total // 1048576,
-                     ram_available_mib=memory.available // 1048576)
     facts['admin'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
     facts['build'] = sys.getwindowsversion().build
     try:
@@ -470,7 +457,7 @@ def preflight(root, host=None, *, full=True):
     preparation = host_preparation_status(root, host)
     checks['whpx'] = dict(preparation, passed=preparation['ok'])
     try:
-        settings = load_settings(root)
+        settings = load_settings(root, host=host)
         check('settings', True, 'В порядке')
     except (OSError, ValueError):
         settings = dict(DEFAULTS)
@@ -537,21 +524,31 @@ def preflight(root, host=None, *, full=True):
         if recovery_available:
             checks['runtime_state'].update(action='recover_session', action_label='Завершить прерванный сеанс',
                 detail='Windows и её контроллер уже завершились. Восстанови прерванный сеанс: при необходимости будет сброшен только одноразовый шлюз. Диск Windows и подключения сохранятся.')
-    required_memory = settings['work_memory_mib'] + settings['gateway_memory_mib'] + 1024
+    host_reserve = 512 if 0 < host['ram_total_mib'] <= 8192 else 1024
+    required_memory = settings['work_memory_mib'] + settings['gateway_memory_mib'] + host_reserve
     memory_ok = already_running or host['ram_available_mib'] >= required_memory
     check('memory', memory_ok,
           'Занята Windows' if already_running else f"{gib(host['ram_available_mib'])} ГБ свободно" if memory_ok else
           f"Нужно {gib(required_memory)} ГБ свободной памяти, сейчас свободно {gib(host['ram_available_mib'])} ГБ. "
           'Закрой лишние приложения или уменьши память Windows в настройках.')
     free = shutil.disk_usage(root).free
-    check('free_space', free >= 2 * 1024 ** 3,
-          f'{gib(free // 1048576)} ГБ' if free >= 2 * 1024 ** 3 else
-          f'Свободно {gib(free // 1048576)} ГБ, нужно хотя бы 2 ГБ. Освободи место на этом диске.')
+    minimum_space, recommended_space = 5 * 1024 ** 3, 10 * 1024 ** 3
+    check('free_space', free >= minimum_space,
+          f'{gib(free // 1048576)} ГБ' if free >= minimum_space else
+          f'Свободно {gib(free // 1048576)} ГБ, нужно хотя бы 5 ГБ для роста диска Windows. Освободи место на этом диске.')
+    if minimum_space <= free < recommended_space:
+        checks['free_space'].update(warning=True,
+            detail=f'Свободно {gib(free // 1048576)} ГБ. Рекомендуется хотя бы 10 ГБ: диск Windows растёт при работе и обновлениях.')
+    volume = {}
     try:
-        location_ok, location_detail = location_check(root, volume_facts(root))
+        volume = volume_facts(root)
+        location_ok, location_detail = location_check(root, volume)
     except OSError:
         location_ok, location_detail = True, 'Не удалось определить тип диска'
     check('location', location_ok, location_detail)
+    if location_ok and volume.get('fs') == 'EXFAT':
+        checks['location'].update(warning=True,
+            detail=location_detail + '. Перед отключением диска полностью выключи Windows в панели и дождись завершения сеанса.')
     gateway_version = None
     if full:
         missing = [name for name in RUNTIME_FILES if name.startswith('runtime/') and not (root / name).is_file()]
@@ -732,7 +729,7 @@ def save_diagnostic_report(root, result):
         raise ValueError('Diagnostic directory escapes the project root')
     public = {key: result[key] for key in (
         'ok', 'message', 'checks', 'blockers', 'settings', 'host', 'host_preparation', 'checked_utc',
-        'already_running', 'network_verified', 'network_acceptance_scope', 'network_warning', 'package_check')
+        'already_running', 'network_verified', 'network_acceptance_scope', 'network_warning', 'package_check', 'action_id')
         if key in result}
     runtime.atomic_json(folder / 'diagnostics-latest.json', public)
     return 'logs/diagnostics-latest.json'
@@ -1199,14 +1196,7 @@ def profile_error(error):
         'Проверь поля подключения или формат импорта. Некорректные данные не сохранены.')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--action', choices=['diagnose', 'status', 'verify-host', 'show-desktop', 'get-settings', 'save-settings', 'start', 'recover-session',
-                                            'collect-report',
-                                            'stop', 'force-stop', 'test-profile', 'repair-gateway',
-                                            *PROFILE_ACTIONS], required=True)
-    args = parser.parse_args()
+def _execute_action(args):
     try:
         root = args.root.resolve(strict=True)
         if args.action == 'verify-host':
@@ -1231,6 +1221,8 @@ def main():
                 diagnostics = preflight(root)
             except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                 diagnostics = None  # the package says the check did not run; the rest is still collected
+            if diagnostics is not None:
+                diagnostics['action_id'] = os.environ['POCKET_WINDOWS_ACTION_ID']
             result = {'ok': True, 'report': bug_report.collect(root, request, diagnostics),
                       'message': 'Отчёт собран.'}
             runtime.append_event(root, 'report', 'report_collected', report_id=result['report']['report_id'],
@@ -1251,6 +1243,7 @@ def main():
             else:
                 result = mark_package_damaged(preflight(root))
             result['package_check'] = integrity
+            result['action_id'] = os.environ['POCKET_WINDOWS_ACTION_ID']
             try:
                 result['diagnostic_report'] = save_diagnostic_report(root, result)
             except (OSError, ValueError):
@@ -1296,8 +1289,49 @@ def main():
         elif args.action == 'force-stop':
             result.update(code='force_stop_refused', detail=str(error), message='Аварийное завершение не подтверждено. Сеанс мог измениться или служебные процессы ещё завершаются. Повтори проверку состояния; чужие процессы не останавливались.')
     result.setdefault('schema', 1)
-    print(json.dumps(result, ensure_ascii=True), flush=True)
-    return 0 if result['ok'] else 1
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--action', choices=['diagnose', 'status', 'verify-host', 'show-desktop', 'get-settings', 'save-settings', 'start', 'recover-session',
+                                            'collect-report', 'stop', 'force-stop', 'test-profile', 'repair-gateway',
+                                            *PROFILE_ACTIONS], required=True)
+    args = parser.parse_args()
+    previous = os.environ.get('POCKET_WINDOWS_ACTION_ID')
+    action_id = previous if previous and re.fullmatch('[a-f0-9]{32}', previous) else uuid.uuid4().hex
+    os.environ['POCKET_WINDOWS_ACTION_ID'] = action_id
+    started, root = time.monotonic(), None
+    try:
+        try:
+            root = args.root.resolve(strict=True)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        logged = root is not None and args.action not in ('status', 'get-settings', 'list-profiles')
+        if logged:
+            runtime.append_event(root, 'backend', 'action_started', action=args.action)
+        try:
+            result = _execute_action(args)
+            result['action_id'] = action_id
+            if not result.get('ok') and not result.get('advice'):
+                advice = tip(result.get('code', ''))
+                if advice:
+                    result['advice'] = advice
+            print(json.dumps(result, ensure_ascii=True), flush=True)
+            if logged:
+                runtime.append_event(root, 'backend', 'action_finished', action=args.action, ok=bool(result.get('ok')),
+                                     result_code=result.get('code'), duration_ms=int((time.monotonic() - started) * 1000))
+            return 0 if result['ok'] else 1
+        except Exception as error:
+            if logged:
+                runtime.append_event(root, 'backend', 'action_error', action=args.action, result_code=type(error).__name__)
+            raise
+    finally:
+        if previous is None:
+            os.environ.pop('POCKET_WINDOWS_ACTION_ID', None)
+        else:
+            os.environ['POCKET_WINDOWS_ACTION_ID'] = previous
 
 
 if __name__ == '__main__':

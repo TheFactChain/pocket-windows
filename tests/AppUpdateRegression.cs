@@ -8,6 +8,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using WindowsClaude.Launcher;
 
@@ -49,6 +51,59 @@ internal static class AppUpdateRegression
     }
     static string Hash(byte[] bytes)
     { using (var hash = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant(); }
+    static object Private(string name, params object[] args)
+    {
+        try { return typeof(AppUpdate).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, args); }
+        catch (TargetInvocationException error) { throw error.InnerException; }
+    }
+    static void PathContracts()
+    {
+        string drive = Path.GetPathRoot(Path.GetTempPath());
+        string parent247 = drive + new string('p', 247 - drive.Length);
+        Private("CheckUpdatePath", Path.Combine(parent247, new string('f', 11)));
+        foreach (string unsupported in new[] { Path.Combine(parent247, new string('f', 12)), Path.Combine(parent247 + "p", "f") })
+        {
+            try { Private("CheckUpdatePath", unsupported); throw new Exception("MAX_PATH boundary accepted"); }
+            catch (InvalidDataException) { }
+        }
+        string root103 = drive + new string('r', 103 - drive.Length);
+        Private("CheckPythonPaths", root103, new string[0], false);
+        foreach (object[] invalid in new[] { new object[] { root103 + "r", new string[0], false }, new object[] { root103, new[] { "scripts/" + new string('f', 140) + ".py" }, false } })
+        {
+            try { Private("CheckPythonPaths", invalid); throw new Exception("Unsupported Python transaction accepted"); }
+            catch (InvalidDataException) { }
+        }
+        Private("CheckPythonPaths", drive + new string('r', 180 - drive.Length), new string[0], true);
+        string scratch = Path.Combine(Path.GetDirectoryName(typeof(AppUpdateRegression).Assembly.Location), "paths-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(scratch);
+        try
+        {
+            string parent = Path.Combine(scratch, new string('j', 247 - scratch.Length - 1));
+            Directory.CreateDirectory(parent);
+            string json = Path.Combine(parent, "status.json");
+            AppUpdate.AtomicJson(json, new Dictionary<string, object> { { "ok", true } });
+            Assert(File.ReadAllText(json).Contains("true"), "Atomic JSON works at file259 / parent247");
+            string collision = Path.Combine(parent, ".12345678.t"); File.WriteAllText(collision, "foreign");
+            try { Private("WriteAtomicJson", json, new Dictionary<string, object>(), collision); throw new Exception("Existing atomic temp reused"); }
+            catch (IOException) { }
+            Assert(File.ReadAllText(collision) == "foreign" && File.ReadAllText(json).Contains("true"), "Atomic collision preserves foreign temp and destination");
+            string work = Path.Combine(scratch, "u-" + new string('a', 16));
+            Private("AllocateWork", work);
+            File.WriteAllText(Path.Combine(work, "foreign.txt"), "keep");
+            try { Private("AllocateWork", work); throw new Exception("Existing work reused"); }
+            catch (IOException) { }
+            Assert(File.ReadAllText(Path.Combine(work, "foreign.txt")) == "keep", "Atomic directory allocation preserves existing work");
+            string longRoot = Path.Combine(scratch, new string('r', 180 - scratch.Length - 1));
+            string kitTarget = Path.Combine(longRoot, "state", "u-" + new string('b', 16));
+            string zip = Path.Combine(scratch, "deepest.zip");
+            using (var archive = ZipFile.Open(zip, ZipArchiveMode.Create))
+                foreach (string name in new[] { "py/python.exe", "scripts/app_update_v2.py", "scripts/release_portable.py", "py/Lib/ensurepip/_bundled/pip-25.0.1-py3-none-any.whl" })
+                    using (var writer = new StreamWriter(archive.CreateEntry(name).Open())) writer.Write("fixture");
+            AppUpdate.ExtractToolkit(zip, kitTarget, CancellationToken.None);
+            Assert(File.Exists(Path.Combine(kitTarget, "py/Lib/ensurepip/_bundled/pip-25.0.1-py3-none-any.whl")), "Deepest shipped fallback bootstrap file fits root180 with short work names");
+        }
+        finally { Directory.Delete(scratch, true); }
+    }
     static void LongPaths()
     {
         string root = Path.Combine(Path.GetDirectoryName(typeof(AppUpdateRegression).Assembly.Location), "long-" + Guid.NewGuid().ToString("N"));
@@ -105,6 +160,7 @@ internal static class AppUpdateRegression
                 bool bootstrap = false;
                 var package = AppUpdate.PrepareOfferAsync(root, offer, value => { if (value["phase"].Equals("bootstrap")) bootstrap = true; }, CancellationToken.None).GetAwaiter().GetResult();
                 Assert(bootstrap && package.DownloadBytes == 17 && package.RequiredFreeBytes == 1234 && package.Stage != null, "One action uses toolkit despite broken installed Python and completes plan plus prepare");
+                Assert(Regex.IsMatch(Path.GetFileName(package.Tools), "^u-[a-f0-9]{16}$"), "New toolkit uses a short allocation label");
                 AppUpdate.Discard(package);
                 Assert(!Directory.Exists(package.Stage), "A discarded prepare leaves no multi-GB stage behind");
                 var fullPackage = AppUpdate.PrepareDownloadAsync(root, offer, true, value => { }, CancellationToken.None).GetAwaiter().GetResult();
@@ -138,11 +194,10 @@ internal static class AppUpdateRegression
         finally { Environment.SetEnvironmentVariable("POCKET_WINDOWS_UPDATE_API", previous); Directory.Delete(root, true); }
     }
     static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
-    static void RecoveryPaths()
+    static void RecoveryPaths(string name)
     {
         string original = Path.Combine(Path.GetDirectoryName(typeof(AppUpdateRegression).Assembly.Location), "recovery-" + Guid.NewGuid().ToString("N"));
         string moved = original + "-moved";
-        string name = "app-updater-" + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(Path.Combine(original, "state", name, "scripts"));
         File.WriteAllText(Path.Combine(original, "state", name, "scripts", "release_portable.py"), "fixture");
         Directory.Move(original, moved);
@@ -162,7 +217,7 @@ internal static class AppUpdateRegression
                     File.WriteAllText(marker, new JavaScriptSerializer().Serialize(value));
                 }
                 Assert(AppUpdate.RecoveryWork(moved) == Path.Combine(moved, "state", name), "Supported recovery path");
-                foreach (string bad in new[] { "../" + name, Path.Combine(original, name), name + "/scripts", "app-updater-invalid" })
+                foreach (string bad in new[] { "../" + name, Path.Combine(original, name), name + "/scripts", "app-updater-invalid", "u-" + new string('a', 15), "u-" + new string('a', 17), "u-" + new string('A', 16), "u-" + new string('a', 16) + "\n" })
                 {
                     value["work"] = bad;
                     File.WriteAllText(marker, new JavaScriptSerializer().Serialize(value));
@@ -378,12 +433,13 @@ internal static class AppUpdateRegression
             }
             V2Contracts();
             LongPaths();
+            PathContracts();
             if (args.Length == 1 && args[0] == "v2-bootstrap") { BootstrapWithoutInstalledPython(); return 0; }
             Assert(!AppUpdate.Newer("99999999999999999999999.1", "2026.10.24.13"), "Overflow must be invalid, not throw");
             Assert(AppUpdate.Newer("2026.10.25.1", "2026.10.24.13"), "New date ordering");
             Assert(!AppUpdate.Newer("2026.10.24.13.0", "2026.10.24.13"), "Trailing zero equality");
             Assert(!AppUpdate.Newer("2026.10.25", "2026.10.24.13") && !AppUpdate.Newer("v2026.10.25.1", "2026.10.24.13"), "Only YYYY.MM.DD.N release ids");
-            if (args.Length == 1 && args[0] == "recovery") { RecoveryPaths(); return 0; }
+            if (args.Length == 1 && args[0] == "recovery") { RecoveryPaths("app-updater-" + Guid.NewGuid().ToString("N")); RecoveryPaths("u-" + Guid.NewGuid().ToString("N").Substring(0, 16)); return 0; }
             if (args.Length == 1 && args[0] == "manifest") { ManifestChecks(); return 0; }
             if (args.Length == 3 && args[0] == "verify")
             {

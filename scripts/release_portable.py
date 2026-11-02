@@ -23,7 +23,7 @@ import uuid
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runtime_config import POWERSHELL, PYTHON, QEMU
+from runtime_config import POWERSHELL, PYTHON, QEMU, updater_work_name, long_paths_enabled
 import pack_existing_runtime as pack
 import prepare_runtime_bundle as bundle
 import launch_runtime as runtime
@@ -258,7 +258,10 @@ def project_processes(root):
                     image = os.path.normcase(os.path.abspath(process['image']))
                     if image.startswith(root + os.sep):
                         relative = Path(image).relative_to(Path(root)).as_posix()
-                        if not (process['pid'] == os.getpid() and re.fullmatch(r'state/app-updater-[a-f0-9]{32}/py/python.exe', relative)):
+                        parts = relative.split('/')
+                        own_updater = (len(parts) == 4 and parts[0] == 'state' and updater_work_name(parts[1])
+                                       and parts[2:] == ['py', 'python.exe'])
+                        if not (process['pid'] == os.getpid() and own_updater):
                             result[process['pid']] = process
             more = kernel.Process32NextW(handle, ctypes.byref(entry))
         if ctypes.get_last_error() != 18:
@@ -643,12 +646,52 @@ def _update_space(rows, previous_bytes):
     return sum(row['bytes'] for row in rows) + 2 * previous_bytes + 16 * 1024**2
 
 
+def check_update_paths(target, names, gateway_version=None):
+    """Without Windows long paths, reject the actual transaction before changing the installation."""
+    if long_paths_enabled():
+        return
+    target = absolute(target)
+    transaction = target/'state'/('app-update-' + '0' * 32)
+    generated = transaction/'generated'
+    paths = [generated/('state/components/catalogs/' + '0' * 64 + '.json'),
+             transaction/'restore'/('0' * 32 + '.tmp')]
+    metadata = [target/JOURNAL, target/'state/update-accepted.json', target/'logs/update-result.json',
+                transaction/'journal.json', generated/INVENTORY, generated/'state/components/current.json',
+                generated/'gateway/packages/current.json', generated/'gateway/packages/update.json']
+    for name in names:
+        paths.extend(base/name for base in (target, transaction/'new', transaction/'old', target/'state'/('0' * 32)/'app'))
+    if gateway_version is not None:
+        prefix = 'gateway/packages/releases/' + gateway_version + '/'
+        paths.extend(base/(prefix + name) for base in (target, transaction/'new', transaction/'old', generated)
+                     for name in ('gateway.qcow2', 'manifest.json'))
+        metadata.append(generated/(prefix + 'manifest.json'))
+    for path in metadata:
+        paths.extend((path, path.with_name('.' + path.name + '-' + '0' * 32 + '.tmp')))
+    for path in paths:
+        if len(str(path).encode('utf-16-le')) // 2 >= 260 or len(str(path.parent).encode('utf-16-le')) // 2 >= 248:
+            raise ValueError('Путь слишком длинный для безопасного обновления. Перенеси папку Pocket Windows ближе к корню диска и повтори. Файлы программы не изменены.')
+
+
 def apply_update(release, target, probe=False, prepared_sha256=None, _local_stage=False):
     release, target = absolute(release), absolute(target)
     local_stage = (_local_stage and release.parent == target / 'state' and bool(re.fullmatch('[a-f0-9]{32}', release.name)))
     if release == target or (prepared_sha256 is None and not local_stage and release.is_relative_to(target)) or target.is_relative_to(release):
         raise ValueError('Release and installed application must be separate directories')
     manifest = prepared_release(release, prepared_sha256, target) if prepared_sha256 else verify_release(release)
+    names = [row['path'] for row in manifest['common_files']]
+    inventory = target/INVENTORY
+    if inventory.exists():
+        previous = read_json(pack.file_under(target, INVENTORY))
+        names.extend(row['path'] for row in validate_common_records(previous.get('files'), transaction=previous.get('schema') == 2))
+    version = None
+    if prepared_sha256:
+        import app_update_v2 as parts
+        index = parts.read_index(release/'index.json', prepared_sha256)
+        version = index['gateway']['version'] if index['gateway'] else None
+    elif (release/'app'/pack.GATEWAY_RECOVERY[1]).exists():
+        with locked_read(pack.file_under(release/'app', pack.GATEWAY_RECOVERY[1])) as stream, zipfile.ZipFile(stream) as archive:
+            version = pack.gateway_package._archive_manifest(archive)['version']
+    check_update_paths(target, names, version)
     with _pinned_directory(target, create=False):
         if not processes_settled(target):
             raise RuntimeError('Close Launcher and shut down Windows and gateway before updating')
@@ -705,7 +748,7 @@ def apply_update(release, target, probe=False, prepared_sha256=None, _local_stag
                 if prepared_sha256:
                     journal['prepared'] = release.name
                 tools = absolute(sys.executable).parent.parent
-                if tools.parent == target / 'state' and re.fullmatch('app-updater-[a-f0-9]{32}', tools.name):
+                if tools.parent == target / 'state' and updater_work_name(tools.name):
                     journal['tools'] = tools.name
             generated = transaction / 'generated'
             directory(generated / 'state')
@@ -960,10 +1003,10 @@ def package_release(release, source, master):
     master_rows = master_files(master)
     for row, name in zip(master_rows, pack.DATA_FILES):
         copy_record(absolute(master) / row['path'], stage / name, row)
-    from runtime_config import DEFAULTS, VIEWER_DEFAULTS
+    from runtime_config import PUBLIC_DEFAULTS, VIEWER_DEFAULTS
     from windows_guest_settings import DEFAULTS as WINDOWS_DEFAULTS
     directory(stage / 'config')
-    for name, value in (('runtime.json', DEFAULTS), ('windows.json', WINDOWS_DEFAULTS), ('viewer.json', VIEWER_DEFAULTS)):
+    for name, value in (('runtime.json', PUBLIC_DEFAULTS), ('windows.json', WINDOWS_DEFAULTS), ('viewer.json', VIEWER_DEFAULTS)):
         atomic_json(stage / 'config' / name, value)
     from portable_app import repair_gateway
     if not repair_gateway(stage)['ok']:
@@ -1317,7 +1360,7 @@ def cleanup_download(target, archive, digest, release_id):
     target, downloaded = absolute(target), absolute(archive)
     folder = downloaded.parent
     if (downloaded.name != 'app.zip' or folder.parent != target / 'state'
-            or not re.fullmatch('app-updater-[a-f0-9]{32}', folder.name) or (target / JOURNAL).exists()):
+            or not updater_work_name(folder.name) or (target / JOURNAL).exists()):
         return
     with _pinned_directory(folder, create=False):
         marker = read_json(pack.file_under(folder, 'download.json'), 4096)

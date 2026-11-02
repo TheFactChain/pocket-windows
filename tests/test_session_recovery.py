@@ -269,5 +269,69 @@ class SessionRecoveryTests(unittest.TestCase):
         with self.patches():
             with self.assertRaises(RuntimeError): runtime.recovery_snapshot(self.root)
 
+    def historical_launch(self):
+        old_root = self.root.parent / (self.root.name + '-before-move')
+        writers = [self.identity(301), self.identity(401, True)]
+        for writer in writers:
+            writer['image'] = str(old_root / Path(writer['image']).relative_to(self.root))
+        folder = self.root / 'logs/runtime-launch-old-root'
+        folder.mkdir(parents=True, exist_ok=True)
+        receipt = folder / 'receipt.json'
+        receipt.write_text(json.dumps({'schema': 1, 'normal_runtime': True, 'project': str(old_root),
+                                       'writers': writers, 'writers_complete': True, 'phase': 'starting'}))
+        stream = folder / 'supervisor.stdout.log'
+        stream.write_bytes(b'old controller log' * 32)
+        return receipt, stream, writers
+
+    def old_launch_budget(self, receipt):
+        import runtime_logs
+        return mock.patch.multiple(runtime_logs, MAX_LOG_BYTES=receipt.stat().st_size + 1,
+                                   NORMAL_PAIR_RESERVE=0, EVENTS_RESERVE=0)
+
+    def test_moved_launch_logs_are_counted_and_pruned_only_after_all_writers_exit(self):
+        receipt, stream, writers = self.historical_launch()
+        before = receipt.read_bytes()
+        with self.patches(), self.old_launch_budget(receipt):
+            report = runtime.prepare_log_budget(self.root)
+        self.assertIn('logs/runtime-launch-old-root/supervisor.stdout.log', report['removed_files'])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertFalse(stream.exists())
+
+    def test_moved_launch_live_unknown_and_same_lifetime_writers_keep_logs(self):
+        for case in ('live', 'denied', 'same-lifetime-other-image'):
+            with self.subTest(case=case):
+                receipt, stream, writers = self.historical_launch()
+                self.identities = {writers[0]['pid']: dict(writers[0])} if case != 'denied' else {}
+                if case == 'same-lifetime-other-image':
+                    self.identities[writers[0]['pid']]['image'] = str(self.root / 'other-python.exe')
+                with self.patches(), self.old_launch_budget(receipt):
+                    if case == 'denied':
+                        with mock.patch.object(runtime, 'process_identity', side_effect=PermissionError('native denial')), \
+                                self.assertRaises(RuntimeError):
+                            runtime.prepare_log_budget(self.root)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            runtime.prepare_log_budget(self.root)
+                self.assertTrue(stream.is_file())
+                self.assertTrue(receipt.is_file())
+
+    def test_moved_launch_pid_reuse_does_not_keep_dead_writer_logs(self):
+        receipt, stream, writers = self.historical_launch()
+        self.identities = {writer['pid']: dict(writer, created_filetime=writer['created_filetime'] + 1) for writer in writers}
+        with self.patches(), self.old_launch_budget(receipt):
+            runtime.prepare_log_budget(self.root)
+        self.assertFalse(stream.exists())
+        self.assertTrue(receipt.is_file())
+
+    def test_moved_launch_incomplete_writer_list_keeps_logs_and_counts_them(self):
+        receipt, stream, _ = self.historical_launch()
+        report = json.loads(receipt.read_text())
+        report['writers_complete'] = False
+        receipt.write_text(json.dumps(report))
+        with self.patches(), self.old_launch_budget(receipt), self.assertRaises(RuntimeError):
+            runtime.prepare_log_budget(self.root)
+        self.assertTrue(stream.is_file())
+        self.assertTrue(receipt.is_file())
+
 
 if __name__=='__main__':unittest.main()

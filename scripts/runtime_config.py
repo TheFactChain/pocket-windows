@@ -1,4 +1,6 @@
-"""Non-secret host-independent runtime settings; profile/VPS data belongs elsewhere."""
+"""Non-secret runtime settings; saved resource choices take precedence over host defaults."""
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -11,10 +13,39 @@ POWERSHELL = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/Windo
 # direct_ru: Russian sites go around the proxy (TCP to Russian addresses only, enforced inside the gateway).
 DEFAULTS = {'schema': 1, 'work_memory_mib': 4096, 'gateway_memory_mib': 1024,
             'vcpus': 2, 'lan_port': 31861, 'direct_ru': True}
+PUBLIC_DEFAULTS = {key: value for key, value in DEFAULTS.items()
+                   if key not in ('work_memory_mib', 'gateway_memory_mib', 'vcpus')}
 RANGES = {'work_memory_mib': (1024, 32768), 'gateway_memory_mib': (256, 4096),
           'vcpus': (1, 32), 'lan_port': (1024, 65535)}
 VIEWER_DEFAULTS = {'schema': 1, 'start_fullscreen': False, 'remember_window': True, 'share_clipboard': True}
 DISPLAY_UPDATE_MS = 16  # picture update period of the SDL window, ~62 Hz: the guest display never exceeds about 60
+
+
+def host_resources():
+    facts = {'ram_total_mib': 0, 'ram_available_mib': 0, 'logical_processors': os.cpu_count() or 2}
+    if os.name != 'nt':
+        return facts
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD),
+                    *[(name, ctypes.c_ulonglong) for name in (
+                        'total', 'available', 'page_total', 'page_available',
+                        'virtual_total', 'virtual_available', 'extended_available')]]
+    memory = MemoryStatus()
+    memory.length = ctypes.sizeof(memory)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MemoryStatus)]
+    kernel.GlobalMemoryStatusEx.restype = wintypes.BOOL
+    if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)):
+        facts.update(ram_total_mib=memory.total // 1048576, ram_available_mib=memory.available // 1048576)
+    return facts
+
+
+def resource_defaults(host):
+    total = host.get('ram_total_mib', 0)
+    cpus = host.get('logical_processors', 2)
+    return {'work_memory_mib': 8192 if total >= 24576 else 4096,
+            'gateway_memory_mib': 512 if 0 < total <= 8192 else 1024,
+            'vcpus': max(2, min(4, cpus // 2))}
 
 
 def pick_lan_port(preferred):
@@ -62,14 +93,19 @@ def load_viewer_settings(root):
             return validate_viewer_settings(json.loads(value))
 
 
-def load_settings(root):
+def load_settings(root, *, host=None):
     path = root / 'config/runtime.json'
     value = {}
     if path.exists():
         if path.stat().st_size > 64 * 1024:
             raise ValueError('Runtime settings file is too large')
         value = json.loads(path.read_text(encoding='utf-8'))
-    return validate_settings(value)
+    settings = validate_settings(value)
+    if any(key not in value for key in ('work_memory_mib', 'gateway_memory_mib', 'vcpus')):
+        for key, initial in resource_defaults(host_resources() if host is None else host).items():
+            if key not in value:
+                settings[key] = initial
+    return settings
 
 
 def validate_settings(value):
@@ -86,3 +122,20 @@ def validate_settings(value):
     if type(result['direct_ru']) is not bool:
         raise ValueError('Invalid runtime setting: direct_ru')
     return result
+
+
+def updater_work_name(value):
+    import re
+    return type(value) is str and re.fullmatch(r'(u-[a-f0-9]{16}|app-updater-[a-f0-9]{32})', value) is not None
+
+
+def long_paths_enabled():
+    if os.name != 'nt':
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\FileSystem') as key:
+            value, kind = winreg.QueryValueEx(key, 'LongPathsEnabled')
+            return kind == winreg.REG_DWORD and value == 1
+    except OSError:
+        return False

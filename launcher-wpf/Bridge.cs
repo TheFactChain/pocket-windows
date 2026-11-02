@@ -83,7 +83,58 @@ internal static class Bridge
 
     internal static async Task<Dictionary<string, object>> RunAsync(string root, string action, object payload)
     {
-        if (action == "prepare-components") return await PrepareComponentsAsync(root).ConfigureAwait(false);
+        return await RunActionAsync(root, action, payload, Guid.NewGuid().ToString("N")).ConfigureAwait(false);
+    }
+
+    static async Task<Dictionary<string, object>> RunActionAsync(string root, string action, object payload, string actionId)
+    {
+        bool logged = action != "status" && action != "get-settings" && action != "list-profiles";
+        if (logged) ActionEvent("action_started", action, actionId, null);
+        try { return CompleteActionReply(await RunCoreAsync(root, action, payload, actionId).ConfigureAwait(false), action, actionId, logged); }
+        catch (Exception)
+        {
+            if (logged) ActionEvent("action_error", action, actionId, Failure(""));
+            throw;
+        }
+    }
+
+    static void ActionEvent(string code, string action, string actionId, Dictionary<string, object> reply)
+    {
+        Event(code, new Dictionary<string, object> { { "action_id", actionId }, { "action", action },
+            { "ok", reply == null ? null : (object)Ok(reply) },
+            { "result_code", reply != null && reply.ContainsKey("code") ? reply["code"] : null } });
+    }
+
+    internal static Dictionary<string, object> CompleteActionReply(Dictionary<string, object> reply, string action, string actionId, bool logged)
+    {
+        reply["action_id"] = actionId;
+        string code = reply.ContainsKey("code") ? Convert.ToString(reply["code"]) : "";
+        if (!Ok(reply) && !reply.ContainsKey("advice") && new[] { "timeout", "invalid_response", "process_failed", "transport_error", "process_start_failed" }.Contains(code))
+            reply["advice"] = "Открой «Проверка» и нажми «Проверить снова». Если ошибка останется, нажми «Сообщить о проблеме»: журналы приложатся сами.";
+        var pending = PendingOperation(reply);
+        if (pending != null) return new PendingReply(reply, CompletePendingActionAsync(pending, action, actionId, logged));
+        if (logged) ActionEvent("action_finished", action, actionId, reply);
+        return reply;
+    }
+
+    static async Task<Dictionary<string, object>> CompletePendingActionAsync(Task<Dictionary<string, object>> pending, string action, string actionId, bool logged)
+    {
+        try
+        {
+            var reply = await pending.ConfigureAwait(false);
+            while (PendingOperation(reply) != null) reply = await PendingOperation(reply).ConfigureAwait(false);
+            return CompleteActionReply(reply, action, actionId, logged);
+        }
+        catch (Exception)
+        {
+            if (logged) ActionEvent("action_error", action, actionId, Failure(""));
+            throw;
+        }
+    }
+
+    static async Task<Dictionary<string, object>> RunCoreAsync(string root, string action, object payload, string actionId)
+    {
+        if (action == "prepare-components") return await PrepareComponentsAsync(root, actionId).ConfigureAwait(false);
         if (action == "prepare-host")
         {
             string script = Path.Combine(root, "scripts", "Prepare-Host.ps1");
@@ -91,7 +142,9 @@ internal static class Bridge
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
             ProcessStartInfo prepare = new ProcessStartInfo(powershell, String.Join(" ", new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Root", root }.Select(Quote)));
             prepare.WorkingDirectory = root;
+            prepare.EnvironmentVariables["POCKET_WINDOWS_ACTION_ID"] = actionId;
             Dictionary<string,object> reply = await RunProcessAsync(prepare, TimeoutMilliseconds(action)).ConfigureAwait(false);
+            reply = CompleteActionReply(reply, action, actionId, false);
             return await CompleteHostPreparationAsync(root, reply).ConfigureAwait(false);
         }
         string python = Path.Combine(root, PythonDir, "python.exe");
@@ -101,6 +154,7 @@ internal static class Bridge
         string[] args = { "-X", "utf8", "-I", "-S", "-B", backend, "--root", root, "--action", action };
         ProcessStartInfo info = new ProcessStartInfo(python, String.Join(" ", args.Select(Quote)));
         info.WorkingDirectory = root;
+        info.EnvironmentVariables["POCKET_WINDOWS_ACTION_ID"] = actionId;
         return await ExecuteProcessAsync(info, TimeoutMilliseconds(action), payload).ConfigureAwait(false);
     }
 
@@ -137,7 +191,8 @@ internal static class Bridge
         if (code == "restart_required") reply["restart_required"] = true;
         if (pending != null) return new PendingReply(reply, CompletePendingHostPreparationAsync(root, pending));
         if (code != "ready") return reply;
-        var verified = await RunAsync(root, "verify-host", null).ConfigureAwait(false);
+        string actionId = reply.ContainsKey("action_id") ? Convert.ToString(reply["action_id"]) : Guid.NewGuid().ToString("N");
+        var verified = await RunActionAsync(root, "verify-host", null, actionId).ConfigureAwait(false);
         verified["preparation_result"] = reply;
         return verified;
     }
@@ -325,13 +380,14 @@ internal static class Bridge
         }
     }
 
-    private static async Task<Dictionary<string, object>> PrepareComponentsAsync(string root)
+    private static async Task<Dictionary<string, object>> PrepareComponentsAsync(string root, string actionId)
     {
         string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
         string script = Path.Combine(root, "scripts", "Prepare-Dependencies.ps1");
         if (!File.Exists(script)) return Failure("Не найден сценарий подготовки. Распакуй полный комплект приложения.");
         ProcessStartInfo info = new ProcessStartInfo(powershell, String.Join(" ", new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Project", root }.Select(Quote)));
         info.WorkingDirectory = root;
+        info.EnvironmentVariables["POCKET_WINDOWS_ACTION_ID"] = actionId;
         Dictionary<string, object> reply = await RunProcessAsync(info, 180000).ConfigureAwait(false);
         string code = reply.ContainsKey("code") ? Convert.ToString(reply["code"]) : "error";
         Dictionary<string, string> messages = new Dictionary<string, string> {
