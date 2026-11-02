@@ -29,6 +29,8 @@ from profile_store import ProfileStore, StoreBusy, StoreError, SecretsUnavailabl
 from gateway_package import inspect_current
 
 ENGINE_SHA256 = '93b16a220fdc7b6125ecd63758fa8cd45f0ec8329359ad27aa796325445f7738'
+MIN_WINDOWS_BUILD = 19041  # Windows 10 2004; the same gate as Prepare-Host.ps1
+WINDOWS_REQUIREMENT = 'Нужна Windows 10 (версия 2004 и новее) или Windows 11, x64, на процессоре x64.'
 RUNTIME_FILES = (PYTHON + '/python.exe',
                  QEMU + '/qemu-system-x86_64.exe',
                  QEMU + '/share/edk2-x86_64-code.fd',
@@ -69,15 +71,18 @@ def gib(mib):
 
 def host_facts():
     facts = {'windows': os.name == 'nt', 'x64': False,
-             'windows_11': False, 'firmware_enabled': None, 'boot_id': None,
+             'windows_supported': False, 'firmware_enabled': None, 'boot_id': None,
              'whpx': False, 'ram_total_mib': 0, 'ram_available_mib': 0,
              'logical_processors': os.cpu_count() or 1, 'admin': False}
     facts.update(host_resources())
     if os.name != 'nt':
         return facts
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     version = sys.getwindowsversion()
-    facts['windows_11'] = version.major == 10 and version.build >= 22000 and version.product_type == 1
+    facts['build'] = version.build
+    facts['windows_supported'] = version.major == 10 and version.build >= MIN_WINDOWS_BUILD and version.product_type == 1
+    if not facts['windows_supported']:
+        return facts
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.IsProcessorFeaturePresent.argtypes = [wintypes.DWORD]
     kernel.IsProcessorFeaturePresent.restype = wintypes.BOOL
     facts['firmware_enabled'] = bool(kernel.IsProcessorFeaturePresent(21))
@@ -104,7 +109,6 @@ def host_facts():
     if kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(machine), ctypes.byref(native)):
         facts['x64'] = native.value == 0x8664 and sys.maxsize > 2 ** 32
     facts['admin'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
-    facts['build'] = sys.getwindowsversion().build
     try:
         whp = ctypes.WinDLL('WinHvPlatform.dll', winmode=0x800)
         present, written = wintypes.BOOL(), wintypes.UINT()
@@ -128,7 +132,7 @@ HOST_MESSAGES = {
     'hypervisor_disabled': ('Запуск гипервизора отключён', 'В BCD отключён запуск гипервизора (hypervisorlaunchtype Off). Проверь конфигурацию загрузки с администратором; приложение её не меняет.', 'host_guidance', 'Открыть инструкцию'),
     'virtualization_unavailable': ('Виртуализация недоступна Windows', 'Windows не подтверждает аппаратную виртуализацию. Проверь настройки UEFI/BIOS или ограничения внешней виртуальной машины; это не доказывает несовместимость процессора.', 'host_guidance', 'Открыть инструкцию'),
     'hypervisor_unavailable': ('Гипервизор Windows недоступен', 'Компонент включён, но Windows не предоставила гипервизор. Проверь загрузку Windows и ограничения системы.', 'host_guidance', 'Открыть инструкцию'),
-    'unsupported_host': ('Эта система не поддерживается', 'Нужна Windows 11 x64 на процессоре x64.', 'host_guidance', 'Открыть требования'),
+    'unsupported_host': ('Эта система не поддерживается', WINDOWS_REQUIREMENT, 'host_guidance', 'Открыть требования'),
     'feature_missing': ('Компонент отсутствует в Windows', 'Платформа гипервизора Windows отсутствует в этой системе. Проверь редакцию и целостность Windows.', 'host_guidance', 'Открыть инструкцию'),
     'source_missing': ('Не найдены файлы компонента Windows', 'Windows не нашла исходные файлы платформы гипервизора. Восстанови хранилище компонентов Windows.', 'host_guidance', 'Открыть инструкцию'),
     'download_failed': ('Windows не загрузила компонент', 'Не удалось загрузить файлы компонента Windows. Проверь интернет и доступность Центра обновления Windows.', 'windows_features', 'Повторить подготовку'),
@@ -192,9 +196,14 @@ def _engine_identity(root):
                 modified=info.st_mtime_ns, changed=info.st_ctime_ns)
 
 
+def _supported_host(host):
+    return (host['windows'] and host['x64'] and host.get('windows_supported') is not False
+            and host.get('build', MIN_WINDOWS_BUILD) >= MIN_WINDOWS_BUILD)
+
+
 def host_preparation_status(root, host):
     """Fresh API availability wins; saved state explains failure, never establishes readiness."""
-    if not host['windows'] or not host['x64'] or host.get('windows_11') is False:
+    if not _supported_host(host):
         return _host_result('unsupported_host')
     if host['whpx']:
         try:
@@ -366,7 +375,7 @@ def _qemu_init_probe(root):
 
 def verify_host(root, host=None):
     host = host_facts() if host is None else host
-    if not host['whpx'] or not host['windows'] or not host['x64'] or host.get('windows_11') is False:
+    if not host['whpx'] or not _supported_host(host):
         return host_preparation_status(root, host)
     from package_integrity import verify_initial
     integrity = verify_initial(root)
@@ -401,7 +410,6 @@ def verify_host(root, host=None):
     return result
 
 
-MIN_WINDOWS_BUILD = 22000  # Windows 11; the same gate as Prepare-Host.ps1
 MAX_ROOT_PATH = 180  # the updater and Python add about 135 characters below the folder, and Windows stops at 260
 
 
@@ -451,9 +459,8 @@ def preflight(root, host=None, *, full=True):
         if not passed:
             checks[name]['advice'] = tip(name)
 
-    passed_x64 = (host['windows'] and host['x64'] and host.get('windows_11') is not False
-                  and host.get('build', MIN_WINDOWS_BUILD) >= MIN_WINDOWS_BUILD)
-    check('windows_x64', passed_x64, 'Windows 11 x64' if passed_x64 else 'Pocket Windows запускается только в Windows 11 x64.')
+    passed_x64 = _supported_host(host)
+    check('windows_x64', passed_x64, 'Windows 10 / 11 x64' if passed_x64 else WINDOWS_REQUIREMENT)
     preparation = host_preparation_status(root, host)
     checks['whpx'] = dict(preparation, passed=preparation['ok'])
     try:

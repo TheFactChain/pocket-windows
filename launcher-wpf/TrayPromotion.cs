@@ -5,6 +5,12 @@ using Microsoft.Win32;
 // so the icon of this exact Launcher.exe is promoted to the visible area once. A value the user already set is never overridden.
 internal static class TrayPromotion
 {
+    internal static string HiddenPanelNotice(int windowsBuild)
+    {
+        string location = windowsBuild < 22000 ? "может быть скрыт за стрелкой у часов" : "у часов";
+        return "Панель свёрнута в трей, значок " + location + ". Двойной щелчок открывает её, меню выключает Windows.";
+    }
+
     internal static bool TryPromote(string exePath)
     {
         try

@@ -58,7 +58,8 @@ public static class PortableHostPreparationNative {
     public static bool Supported() {
         VersionInfo version = new VersionInfo(); version.Size = Marshal.SizeOf(version);
         ushort machine, native;
-        return IntPtr.Size == 8 && RtlGetVersion(ref version) == 0 && version.Major == 10 && version.Build >= 22000 && version.ProductType == 1 && IsWow64Process2(GetCurrentProcess(), out machine, out native) && native == 0x8664;
+        // Windows 10 2004; keep in sync with portable_app.MIN_WINDOWS_BUILD.
+        return IntPtr.Size == 8 && RtlGetVersion(ref version) == 0 && version.Major == 10 && version.Build >= 19041 && version.ProductType == 1 && IsWow64Process2(GetCurrentProcess(), out machine, out native) && native == 0x8664;
     }
     public static bool Whpx() {
         try { int present; uint written; return WHvGetCapability(0, out present, 4, out written) == 0 && present != 0; }
@@ -146,7 +147,7 @@ function New-HostPreparationResult([string]$Code, $Diagnostics) {
         restart_required = 'The virtualization component is enabled. Restart Windows when convenient, then check this PC again.'
         uac_cancelled = 'Administrator approval was cancelled. The PC preparation was not started.'
         outcome_unknown = 'Preparation is still pending or its outcome is unknown. Check again later. If this persists, restart this PC when convenient, then retry preparation. Windows will not restart automatically.'
-        unsupported_host = 'Windows 11 x64 and Windows PowerShell 5.1 are required.'
+        unsupported_host = 'Windows 10 version 2004 or later, or Windows 11, on an x64 processor and Windows PowerShell 5.1 are required.'
         unsafe_path = 'The portable directory or operation files are unavailable or contain unsupported links.'
         dism_failed = 'Windows could not enable Hypervisor Platform. Check Windows component servicing and try again.'
         feature_unavailable = 'Hypervisor Platform is still unavailable. Check virtualization support and restart Windows if required.'

@@ -428,7 +428,8 @@ class PortableAppTests(unittest.TestCase):
         self.assertIsNotNone(app, 'EXE backend is missing')
 
     def facts(self, available=8192):
-        return {'windows': True, 'x64': True, 'whpx': True, 'ram_total_mib': 16384,
+        return {'windows': True, 'x64': True, 'windows_supported': True, 'build': 19045,
+                'whpx': True, 'ram_total_mib': 16384,
                 'ram_available_mib': available, 'admin': False}
 
     def test_clean_empty_copy_is_blocked_without_writing_files(self):
@@ -794,12 +795,25 @@ class PortableAppTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn('слишком длинный', detail)
 
-    def test_windows_10_is_refused_by_the_same_gate_as_prepare_host(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(app, 'host_facts', return_value=self.facts() | {'build': 19045}):
-            report = app.preflight(Path(directory))
-        self.assertFalse(report['checks']['windows_x64']['passed'])
-        self.assertIn('Windows 11', report['checks']['windows_x64']['detail'])
+    def test_windows_10_2004_and_newer_pass_the_host_gate(self):
+        for build in (19041, 19045, 22000, 26100):
+            with self.subTest(build=build), tempfile.TemporaryDirectory() as directory:
+                report = app.preflight(Path(directory), host=self.facts() | {'build': build}, full=False)
+            self.assertTrue(report['checks']['windows_x64']['passed'])
+            self.assertEqual(report['checks']['whpx']['code'], 'ready')
+
+    def test_older_windows_is_refused_consistently_before_any_engine_probe(self):
+        for build in (18363, 19040):
+            with self.subTest(build=build), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(app, '_qemu_init_probe') as probe:
+                root = Path(directory)
+                host = self.facts() | {'build': build}
+                report = app.preflight(root, host=host, full=False)
+                self.assertFalse(report['checks']['windows_x64']['passed'])
+                self.assertIn('2004', report['checks']['windows_x64']['detail'])
+                self.assertEqual(report['checks']['whpx']['code'], 'unsupported_host')
+                self.assertEqual(app.verify_host(root, host)['code'], 'unsupported_host')
+                probe.assert_not_called()
 
 
 if __name__ == '__main__':

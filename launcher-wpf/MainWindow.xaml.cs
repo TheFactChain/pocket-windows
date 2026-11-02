@@ -1387,7 +1387,7 @@ namespace WindowsClaude.Launcher
             if (trayIcon != null && !trayNoticeShown)
             {
                 trayNoticeShown = true;
-                trayIcon.ShowBalloonTip(4000, "Pocket Windows", "Панель свёрнута в трей, значок у часов. Двойной щелчок открывает её, меню выключает Windows.", Forms.ToolTipIcon.Info);
+                trayIcon.ShowBalloonTip(4000, "Pocket Windows", TrayPromotion.HiddenPanelNotice(Environment.OSVersion.Version.Build), Forms.ToolTipIcon.Info);
             }
         }
 

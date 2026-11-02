@@ -22,6 +22,12 @@ internal static class LauncherTrayRegression
 
     static int Main()
     {
+        foreach (int build in new[] { 19041, 19045, 21999 })
+            Assert(TrayPromotion.HiddenPanelNotice(build).Contains("за стрелкой у часов"), "Windows 10 explains where the hidden icon is");
+        foreach (int build in new[] { 22000, 26100 })
+            Assert(!TrayPromotion.HiddenPanelNotice(build).Contains("за стрелкой"), "Windows 11 retains the promoted icon guidance");
+        Assert(TrayPromotion.HiddenPanelNotice(19045).Contains("Двойной щелчок"), "the notice explains how to reopen the panel");
+
         // Machines that run need no attention, whatever the transitional state names are.
         Assert(AttentionPolicy.Classify(true, "running", "running", false) == null, "running machines are fine");
         Assert(AttentionPolicy.Classify(true, "starting", "reconnecting", false) == null, "start and reconnect are not failures");

@@ -52,6 +52,8 @@ internal static class LauncherSharedSourceRegression
                 else
                 {
                     Assert(Bridge.Message(result) != "canonical English", "localized outcome: " + code);
+                    if (code == "unsupported_host")
+                        Assert(Bridge.Message(result).Contains("Windows 10") && Bridge.Message(result).Contains("2004"), "unsupported host explains the Windows 10 version floor");
                     Assert(Object.ReferenceEquals(result["diagnostics"], diagnostics), "structured diagnostics retained");
                     if (code == "future_code") Assert(!Bridge.Message(result).Contains("BIOS"), "unknown failure never invents firmware cause");
                     if (code == "restart_required") Assert((bool)result["restart_required"], "restart does not require Python or probe");

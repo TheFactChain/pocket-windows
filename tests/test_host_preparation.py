@@ -90,6 +90,37 @@ function Invoke-HostPreparationDism { throw 'must not change Windows' }
         self.assertFalse(data['result']['restart_required'])
         self.assertFalse((self.root / 'state').exists())
 
+    def test_native_host_gate_accepts_2004_and_rejects_old_windows_server_and_arm(self):
+        # Replace only OS probes; compile and execute the real Supported() gate.
+        source = self.script.read_text(encoding='utf-8-sig').replace(
+            '[DllImport("ntdll.dll", CharSet=CharSet.Unicode)] static extern int RtlGetVersion(ref VersionInfo info);',
+            'public static int FixtureMajor=10, FixtureBuild=19041; public static byte FixtureProduct=1; '
+            'public static ushort FixtureNative=0x8664; '
+            'static int RtlGetVersion(ref VersionInfo info) { info.Major=FixtureMajor; info.Build=FixtureBuild; '
+            'info.ProductType=FixtureProduct; return 0; }').replace(
+            '[DllImport("kernel32.dll")] static extern bool IsWow64Process2(IntPtr process, out ushort machine, out ushort native);',
+            'static bool IsWow64Process2(IntPtr process, out ushort machine, out ushort native) '
+            '{ machine=0; native=FixtureNative; return true; }')
+        self.script.write_text(source, encoding='utf-8-sig')
+        command = """
+$ErrorActionPreference='Stop'
+. 'SCRIPT'
+Initialize-HostPreparationNative
+$cases=@(@(10,18363,1,34404),@(10,19040,1,34404),@(10,19041,1,34404),@(10,19045,1,34404),
+         @(10,22000,1,34404),@(10,26100,1,34404),@(10,20348,3,34404),@(10,19045,2,34404),
+         @(10,26100,1,43620),@(10,19045,1,332),@(6,9600,1,34404))
+@($cases | ForEach-Object {
+    [PortableHostPreparationNative]::FixtureMajor=$_[0]; [PortableHostPreparationNative]::FixtureBuild=$_[1]
+    [PortableHostPreparationNative]::FixtureProduct=$_[2]; [PortableHostPreparationNative]::FixtureNative=$_[3]
+    [PortableHostPreparationNative]::Supported()
+}) | ConvertTo-Json -Compress
+""".replace('SCRIPT', str(self.script).replace("'", "''"))
+        encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
+        result = subprocess.run([str(POWERSHELL), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors='replace'))
+        self.assertEqual(json.loads(result.stdout), [False, False, True, True, True, True, False, False, False, False, False])
+
     def test_uac_cancellation_has_distinct_safe_result(self):
         data = self.run_fixture("""
 function Start-ElevatedHostPreparation {
@@ -406,6 +437,8 @@ function Get-HostPreparationFacts { @{supported=$false;whpx=$false} }
 function Start-ElevatedHostPreparation { throw 'must not elevate' }
 """)
         self.assertEqual(data['result']['code'], 'unsupported_host')
+        self.assertIn('Windows 10', data['result']['message'])
+        self.assertIn('2004', data['result']['message'])
         target = self.root / 'outside'
         target.mkdir()
         (self.root / 'state').symlink_to(target, target_is_directory=True)

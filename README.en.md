@@ -169,12 +169,14 @@ Save your work inside Windows and end the session with **«Выключить Wi
 
 | Resource | Requirement |
 | --- | --- |
-| System | Windows 11 x64 and .NET Framework 4.8 |
+| System | Windows 10 version 2004 or later, or Windows 11, x64 on an x64 processor, and .NET Framework 4.8 |
 | Virtualization | Enabled in BIOS/UEFI, with Windows Hypervisor Platform available |
 | Available RAM | **5 GiB free** on PCs with up to 8 GiB RAM; **6–10 GiB free** with automatic settings on larger PCs |
 | Space after extraction | About **18.1 GB** plus **at least another 5 GiB free** to start; **10 GiB** of headroom is recommended |
 | Download and extraction | Around **40 GB free** is recommended if you keep the downloaded ZIP |
 | Network | Internet access and a working server or proxy of a supported type |
+
+The bundled guest remains Windows 11. Windows 10 host support is available for testing on a real PC; automated tests do not replace that acceptance. Standard support for Windows 10 Home/Pro ended on October 14, 2025; [ESU and LTSC/LTSB have separate terms and timelines](https://learn.microsoft.com/en-us/windows/release-health/release-information).
 
 A new bundle chooses memory and CPU settings for the PC: 4 GiB for Windows, or 8 GiB on PCs with at least 24 GiB RAM. Manually saved values are preserved. The memory requirement is recalculated when you change the allocated memory. Disk usage grows as you add data to Windows.
 

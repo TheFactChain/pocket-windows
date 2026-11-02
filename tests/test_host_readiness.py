@@ -27,8 +27,42 @@ class HostReadinessTests(unittest.TestCase):
         self.assertIn(mock.call('WinHvPlatform.dll', winmode=0x800), load.call_args_list)
 
     def facts(self, whpx=False, boot='a' * 32):
-        return dict(windows=True, x64=True, windows_11=True, whpx=whpx, boot_id=boot,
+        return dict(windows=True, x64=True, windows_supported=True, build=19045, whpx=whpx, boot_id=boot,
                     firmware_enabled=True, ram_total_mib=16384, ram_available_mib=8192, admin=False)
+
+    def test_native_version_and_architecture_reject_old_windows_servers_and_emulation(self):
+        cases = [(10, 18363, 1, 0x8664, False), (10, 19040, 1, 0x8664, False),
+                 (10, 19041, 1, 0x8664, True), (10, 19045, 1, 0x8664, True),
+                 (10, 22000, 1, 0x8664, True), (10, 26100, 1, 0x8664, True),
+                 (10, 20348, 3, 0x8664, False), (10, 19045, 2, 0x8664, False),
+                 (10, 26100, 1, 0xAA64, False), (10, 19045, 1, 0x014c, False),
+                 (6, 9600, 1, 0x8664, False)]
+        for major, build, product, native, expected in cases:
+            with self.subTest(major=major, build=build, product=product, native=native):
+                kernel = mock.Mock()
+                def architecture(process, machine, native_machine):
+                    app.ctypes.cast(native_machine, app.ctypes.POINTER(app.wintypes.WORD)).contents.value = native
+                    return True
+                kernel.IsWow64Process2.side_effect = architecture
+                version = mock.Mock(major=major, build=build, product_type=product)
+                with mock.patch.object(app, 'host_resources', return_value={}), \
+                        mock.patch.object(app.sys, 'getwindowsversion', return_value=version), \
+                        mock.patch.object(app.ctypes, 'WinDLL', return_value=kernel), \
+                        mock.patch.object(app.ctypes, 'windll'):
+                    host = app.host_facts()
+                self.assertEqual(host['build'], build)
+                with tempfile.TemporaryDirectory() as directory:
+                    result = app.host_preparation_status(Path(directory), host)
+                self.assertEqual(result['code'], 'check_required' if expected else 'unsupported_host')
+
+    def test_old_windows_is_rejected_before_loading_newer_native_apis(self):
+        version = mock.Mock(major=10, build=10240, product_type=1)
+        with mock.patch.object(app, 'host_resources', return_value={}), \
+                mock.patch.object(app.sys, 'getwindowsversion', return_value=version), \
+                mock.patch.object(app.ctypes, 'WinDLL', side_effect=AssertionError('new API must not be loaded')):
+            host = app.host_facts()
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(app.host_preparation_status(Path(directory), host)['code'], 'unsupported_host')
 
     def record(self, root, code='restart_required', boot='a' * 32, **diagnostics):
         state = root / 'state'
