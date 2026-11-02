@@ -114,7 +114,9 @@ internal sealed partial class ConfinedFileStore : INTFileStore
     private NTStatus PinParents(string relative,out List<SafeFileHandle> pins)
     {
         pins=new List<SafeFileHandle>();string current=root.Substring(0,3);
-        if(ProtectedPath(Path.Combine(root,relative)))return NTStatus.STATUS_ACCESS_DENIED;
+        // A guest path past the legacy limit must fail the request, not throw out of the SMB callback and end the helper.
+        try{if(ProtectedPath(Path.Combine(root,relative)))return NTStatus.STATUS_ACCESS_DENIED;}
+        catch(IOException){return NTStatus.STATUS_OBJECT_NAME_INVALID;}
         List<string> directories=new List<string>{current};
         if(root.Length>3)foreach(string part in root.Substring(3).Split('\\')){current=Path.Combine(current,part);directories.Add(current);}
         int separator=relative.LastIndexOf('\\');string parent=separator<0?"":relative.Substring(0,separator);

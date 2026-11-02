@@ -379,6 +379,7 @@ internal static class HostFileStoreRegression
         else{hardlinkBlocked=true;Console.Error.WriteLine("BLOCKED hardlink fixture: "+Marshal.GetLastWin32Error());}
         Ok(Open(store,"Переименован.txt",CreateDisposition.FILE_OPEN,out handle),"Open rename source");
         var escape=new FileRenameInformationType2{FileName="..\\outside\\escape.txt"};Assert(store.SetFileInformation(handle,escape)!=NTStatus.STATUS_SUCCESS,"Rename escaped root");Assert(escape.FileName=="..\\outside\\escape.txt","Denied rename mutated request");
+        NTStatus renameOverlong=NTStatus.STATUS_SUCCESS;try{renameOverlong=store.SetFileInformation(handle,new FileRenameInformationType2{FileName=new string('d',100)+"\\"+new string('e',100)+"\\"+new string('f',100)+"\\renamed.txt"});}catch(Exception error){Assert(false,"Overlong rename target must fail the request, not throw: "+error.GetType().Name);}Assert(renameOverlong==NTStatus.STATUS_OBJECT_NAME_INVALID,"Overlong rename target status: "+renameOverlong);
         Assert(store.SetFileInformation(handle,new FileLinkInformationType2{FileName="linked.txt"})!=NTStatus.STATUS_SUCCESS,"Remote hardlink creation accepted");byte[] output;Assert(store.DeviceIOControl(handle,0x900A4,new byte[0],out output,0)==NTStatus.STATUS_NOT_SUPPORTED,"Arbitrary FSCTL accepted");
         Assert(store.SetFileSystemInformation(null)==NTStatus.STATUS_ACCESS_DENIED,"Volume mutation accepted");
         Ok(store.SetFileInformation(handle,new FileDispositionInformation{DeletePending=true}),"Delete mark");Ok(store.CloseFile(handle),"Delete close");Assert(!File.Exists(Path.Combine(root,"Переименован.txt")),"Delete failed");
@@ -390,6 +391,9 @@ internal static class HostFileStoreRegression
         }
         Assert(Open(store,"missing.txt",CreateDisposition.FILE_OPEN,out handle)==NTStatus.STATUS_OBJECT_NAME_NOT_FOUND,"Native missing-file status lost");
         NTStatus missingParent=Open(store,"missing-parent\\missing-child.txt",CreateDisposition.FILE_OPEN,out handle);Assert(missingParent==NTStatus.STATUS_OBJECT_NAME_NOT_FOUND||missingParent==NTStatus.STATUS_OBJECT_PATH_NOT_FOUND,"Win32 pin failure must return a mapped missing-parent status");
+        string overlong=new string('a',100)+"\\"+new string('b',100)+"\\"+new string('c',100)+"\\item.txt";
+        foreach(CreateDisposition mode in new[]{CreateDisposition.FILE_OPEN,CreateDisposition.FILE_OPEN_IF,CreateDisposition.FILE_SUPERSEDE})
+        {NTStatus refused=NTStatus.STATUS_SUCCESS;try{refused=Open(store,overlong,mode,out handle);}catch(Exception error){Assert(false,"Overlong path must fail the request, not throw: "+mode+" "+error.GetType().Name);}Assert(refused==NTStatus.STATUS_OBJECT_NAME_INVALID,"Overlong path status: "+mode+" "+refused);}
         Ok(Open(store,"overwrite.txt",CreateDisposition.FILE_CREATE,out handle),"Overwrite fixture");Ok(store.WriteFile(out written,handle,0,new byte[20]),"Overwrite fixture write");Ok(store.CloseFile(handle),"Overwrite fixture close");
         Ok(Open(store,"overwrite.txt",CreateDisposition.FILE_OVERWRITE,out handle),"Safe overwrite");Assert(lastFileStatus==FileStatus.FILE_OVERWRITTEN,"Safe overwrite FileStatus lost");Ok(store.CloseFile(handle),"Overwrite close");Assert(new FileInfo(Path.Combine(root,"overwrite.txt")).Length==0,"Overwrite did not truncate");
         Ok(Open(store,"overwrite.txt",CreateDisposition.FILE_SUPERSEDE,out handle),"Safe supersede");Assert(lastFileStatus==FileStatus.FILE_SUPERSEDED,"Supersede FileStatus lost");Ok(store.CloseFile(handle),"Supersede close");
