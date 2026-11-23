@@ -2,6 +2,9 @@
 first and sent after; if Telegram fails, the row stays and the background pass sends it again with growing pauses.
 A key makes a message unique, so a repeated notice or a retried handler never sends it twice."""
 import json
+import time
+
+from . import metrics
 
 from .db import tx
 from .store import run
@@ -13,17 +16,33 @@ MAX_TRIES = 30  # about a day of attempts
 def add(conn, key, kind, payload, now):
     """The row for this key; it is created only once. (row, created)."""
     with tx(conn):
-        cursor = conn.execute('INSERT OR IGNORE INTO outbox(key, kind, payload, next_at, created_at) VALUES (?,?,?,?,?)',
-                              (key, kind, json.dumps(payload, ensure_ascii=False), now, now))
-        return conn.execute('SELECT * FROM outbox WHERE key=?', (key,)).fetchone(), cursor.rowcount == 1
+        created = enqueue(conn, key, kind, payload, now)
+        return conn.execute('SELECT * FROM outbox WHERE key=?', (key,)).fetchone(), created
+
+
+def enqueue(conn, key, kind, payload, now):
+    """Insert in the caller's transaction when a sale or campaign must commit together with its notification."""
+    cursor = conn.execute('INSERT OR IGNORE INTO outbox(key, kind, payload, next_at, created_at) VALUES (?,?,?,?,?)',
+                          (key, kind, json.dumps(payload, ensure_ascii=False), now, now))
+    return cursor.rowcount == 1
 
 
 def due(conn, now, limit=20):
-    return conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_at<=? ORDER BY id LIMIT ?", (now, limit)).fetchall()
+    return conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_at<=? ORDER BY kind='broadcast', id LIMIT ?",
+                        (now, limit)).fetchall()
+
+
+def _broadcast_result(conn, row_id, result, now):
+    row = conn.execute("SELECT key FROM outbox WHERE id=? AND kind='broadcast'", (row_id,)).fetchone()
+    if row and row['key'].startswith('news:'):
+        campaign = row['key'].split(':', 2)[1]
+        metrics.capture(conn, 'broadcast:%s:%d' % (campaign, row_id), result, now, channel='telegram', source='news_' + campaign)
 
 
 def done(conn, row_id):
-    run(conn, "UPDATE outbox SET status='done', error=NULL WHERE id=?", (row_id,))
+    with tx(conn):
+        conn.execute("UPDATE outbox SET status='done', error=NULL WHERE id=?", (row_id,))
+        _broadcast_result(conn, row_id, 'campaign_sent', int(time.time()))
 
 
 def retry(conn, row_id, now, error, keep_trying=False):
@@ -33,6 +52,7 @@ def retry(conn, row_id, now, error, keep_trying=False):
         tries = row['tries'] + 1
         if tries >= MAX_TRIES and not keep_trying:
             conn.execute("UPDATE outbox SET status='failed', tries=?, error=? WHERE id=?", (tries, error[:200], row_id))
+            _broadcast_result(conn, row_id, 'campaign_failed', now)
             return True
         conn.execute('UPDATE outbox SET tries=?, next_at=?, error=? WHERE id=?',
                      (tries, now + PAUSES[min(tries - 1, len(PAUSES) - 1)], error[:200], row_id))
@@ -40,7 +60,9 @@ def retry(conn, row_id, now, error, keep_trying=False):
 
 
 def fail(conn, row_id, error):
-    run(conn, "UPDATE outbox SET status='failed', error=? WHERE id=?", (error[:200], row_id))
+    with tx(conn):
+        conn.execute("UPDATE outbox SET status='failed', error=? WHERE id=?", (error[:200], row_id))
+        _broadcast_result(conn, row_id, 'campaign_failed', int(time.time()))
 
 
 def update_payload(conn, row_id, payload):

@@ -7,29 +7,31 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from shop import seed, texts  # noqa: E402
+sys.path.insert(0, str(HERE))
+from shop import seed, texts, youproxy  # noqa: E402
+import legal  # noqa: E402
 
 esc = html.escape
 BOT = 'https://t.me/FactChainStore_bot'
 CONTACT = 'https://t.me/benbadben'
 
 FAQ = (
-    ('Как оплатить?', 'Оформление идёт в Telegram-боте. Выбираешь товар, бот показывает сумму и реквизиты для перевода по СБП. '
-                      'Переводишь в приложении своего банка и нажимаешь «Я оплатил». Данные банковской карты мы не получаем.'),
-    ('Как быстро выдадут заказ?', 'Мы находим оплату, обычно за несколько минут, и бот пишет об этом в чате. Дальше мы оформляем заказ вручную: '
-                                  'срок указан в карточке товара, обычно до 30 минут. Если нужны данные от тебя, спросим в чате бота.'),
-    ('Что если что-то не работает?', 'Напиши в чат бота: сообщение сразу попадает к нам. Если результат не работает по нашей вине '
-                                      'и исправить не получилось, вернём деньги.'),
-    ('Можно ли вернуть деньги?', 'До выдачи заказа возвращаем всю сумму по твоей просьбе. Условия после выдачи описаны на странице '
-                                  '<a href="/refund.html">«Возврат и отмена»</a>.'),
-    ('Безопасно ли платить?', 'Перевод идёт через СБП в приложении твоего банка, мы видим только факт оплаты и сумму. '
-                              'Пароли от твоих аккаунтов мы не просим и не храним.'),
-    ('Нужен ли мой аккаунт?', 'Для подписок на нейросети да: подписку мы оформляем на твой аккаунт. Если его ещё нет, подскажем, как создать. '
-                              'Для подключения Pocket Windows достаточно установленной программы.'),
+    ('Как оплатить?', 'Открой заказ в Telegram. Бот покажет подключённый платёжный сервис или реквизиты СБП для этого заказа. '
+                      'После оплаты формируется электронный чек НПД.'),
+    ('Как быстро выполняется заказ?', 'Прокси выдаются автоматически: обычно от нескольких секунд до 5 минут, при технических работах '
+                                      'или ручной проверке до 24 часов. Настройки появятся в разделе «Мои прокси». Для остальных услуг '
+                                      'срок указан в карточке услуги. Если нужны данные от тебя, спросим в чате бота.'),
+    ('Что если что-то не работает?', 'Напиши в чат бота: обращение сразу попадает в поддержку. Если неисправность подтвердится и '
+                                      'исправить её не получится, деньги вернутся по правилам страницы <a href="/refund">«Возврат и отмена»</a>.'),
+    ('Можно ли вернуть деньги?', 'До выдачи заказа по твоей просьбе возвращается вся сумма. Условия после выдачи описаны на странице '
+                                  '<a href="/refund">«Возврат и отмена»</a>.'),
+    ('Безопасно ли платить?', 'Используй способ оплаты, который показан в заказе. Не отправляй данные карты, пароли и коды входа в чат.'),
+    ('Нужен ли аккаунт?', 'Требования для конкретного сервиса указаны в карточке в Telegram.'),
 )
 
-STEPS = ('Открой магазин в Telegram и выбери товар.', 'Переведи сумму по СБП и нажми «Я оплатил». Заказ ждёт оплаты 24 часа.',
-         'Мы находим оплату, бот пришлёт сообщение.', 'Мы оформляем заказ вручную и пишем в чате, когда он выдан.')
+STEPS = ('Открой бота в Telegram, выбери услугу и подтверди условия.', 'Оплати заказ способом, который покажет бот.',
+         'Бот сам увидит оплату и пришлёт сообщение.', 'Бот пришлёт уведомление, когда заказ готов.')
+HIDDEN = ('chatgpt', 'google-ai')  # services of other brands are sold in the bot only, the site shows no third-party marks
 
 
 def li(items):
@@ -38,129 +40,272 @@ def li(items):
 
 def product(item):
     sku = item['sku']
-    price = texts.rub(item['price_kop'])
+    price = 'от ' + texts.rub(youproxy.WEEK_PRICE_KOP) if sku == youproxy.SKU else texts.rub(item['price_kop'])
     facts = []
     if item['period']:
-        facts.append('<span class="chip">Срок: %s</span>' % esc(item['period']))
+        period = '7 или 30 дней' if sku == youproxy.SKU else item['period']
+        facts.append('<span class="chip">Срок: %s</span>' % esc(period))
     facts.append('<span class="chip">Выдача: %s</span>' % esc(item['delivery']))
     return f"""
       <article class="product" id="{esc(sku)}">
         <header>
           <div class="emoji" aria-hidden="true">{item['emoji']}</div>
           <div>
-            <h3>{esc(item['title'])}</h3>
-            <p class="tagline">{esc(item['tagline'])}</p>
+            <h3 data-f="title">{esc(item['title'])}</h3>
+            <p class="tagline" data-f="description">{esc(item['tagline'])}</p>
           </div>
           <div class="price" data-price="{esc(sku)}">{price}</div>
         </header>
-        <p>{esc(item['details'])}</p>
         <div class="cols">
-          <div><h4>Что входит</h4><ul>{li(item['includes'])}</ul></div>
-          <div><h4>Что нужно от тебя</h4><ul>{li(item['needs'])}</ul></div>
+          <div><h4>Как это работает</h4><ol data-f="steps">{li(item['steps'])}</ol></div>
+          <div><h4>Важно</h4><ul data-f="notes">{li(item['notes'])}</ul></div>
         </div>
         <div class="foot">
           <div class="chips">{''.join(facts)}</div>
-          <a class="btn" href="{BOT}?start=buy_{esc(sku)}__site">Купить в Telegram</a>
+          <a class="btn" href="{BOT}?start=buy_{esc(sku)}__site">Оформить в Telegram</a>
         </div>
       </article>"""
 
 
 def catalog():
     out, last = [], None
-    for item in sorted(seed.PRODUCTS, key=lambda p: p['sort']):
-        if item['category'] != last:
-            last = item['category']
+    sections = {section['key']: section for section in seed.SECTIONS}
+    for item in sorted(seed.PRODUCTS, key=lambda p: (sections.get(p['section'], {}).get('sort', 999), p['sort'])):
+        if item['section'] in HIDDEN or not item.get('active', True):
+            continue
+        title = sections.get(item['section'], {}).get('title', 'Другое')
+        if title != last:
+            last = title
             out.append('      <h3 class="category">%s</h3>' % esc(last))
         out.append(product(item))
     out.append(f"""
       <article class="product other">
         <header>
           <div class="emoji" aria-hidden="true">➕</div>
-          <div><h3>Другая подписка на нейросеть</h3><p class="tagline">другие сервисы по запросу</p></div>
+          <div><h3>Сопровождение других онлайн-сервисов</h3><p class="tagline">по запросу</p></div>
           <div class="price">по запросу</div>
         </header>
-        <p>Нужен другой сервис или тариф? Напиши, какой именно, и мы назовём цену и срок. Оформляем так же: на твой аккаунт, после оплаты, вручную.</p>
+        <p>Нужно подключить тариф другого онлайн-сервиса или ИИ-инструмента? Напиши, какой именно: поддержка назовёт цену и срок. Подключение на твой аккаунт, после оплаты, вручную.</p>
         <div class="foot"><div class="chips"></div><a class="btn soft" href="{BOT}?start=ask__site">Спросить в Telegram</a></div>
       </article>""")
     return '\n'.join(out)
 
 
-def render():
-    steps = ''.join('<li>%s</li>' % esc(step) for step in STEPS)
-    faq = ''.join('<details><summary>%s</summary><p>%s</p></details>' % (esc(q), a) for q, a in FAQ)
-    docs = ''.join('<a href="%s">%s</a>' % (url.replace(seed.SITE, ''), esc(name)) for name, url in seed.DOCS)
-    return f"""<!doctype html>
+NAV_DOCS = (('offer', 'Оферта'), ('terms', 'Соглашение'), ('privacy', 'Конфиденциальность'), ('refund', 'Возврат'))
+HEAD = """<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FactChain Store: подписки на нейросети и подключение</title>
-<meta name="description" content="Оформляем подписки ChatGPT Plus и Go, Claude Pro и личное подключение для Pocket Windows. Оплата рублями по СБП, поддержка в Telegram.">
+<title>%s</title>
+<meta name="description" content="%s">
+<meta name="color-scheme" content="dark">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="wrap">
-  <header class="top">
-    <a class="brand" href="/">FactChain Store</a>
-    <nav><a href="#catalog">Каталог</a><a href="#how">Как купить</a><a href="#faq">Вопросы</a><a href="#contacts">Контакты</a></nav>
-  </header>
+<div class="glow" aria-hidden="true"></div>
+"""
 
-  <section class="hero">
-    <h1>Подписки на нейросети и личное подключение</h1>
-    <p>Оформим подписку на нейросеть для тебя и настроим личное подключение для Pocket Windows. Платишь рублями, заказ выдаём вручную, поддержка отвечает в Telegram.</p>
-    <a class="btn big" href="{BOT}?start=site">Открыть магазин в Telegram</a>
-    <ul class="trust">
-      <li>Оплата рублями по СБП</li>
-      <li>Оплату находим за несколько минут</li>
-      <li>Выдача вручную, обычно до 30 минут</li>
-      <li>Поддержка в чате бота</li>
-    </ul>
-  </section>
 
-  <section id="catalog">
-    <h2>Каталог</h2>
+def docs_links():
+    return ''.join('<a href="/%s">%s</a>' % (slug, name) for slug, name in NAV_DOCS)
+
+
+def top(nav):
+    return f"""<header class="top"><div class="wrap bar">
+  <a class="brand" href="/"><span class="logo">F</span>FactChain Store</a>
+  <nav>{nav}</nav>
+</div></header>
+"""
+
+
+FOOT = f"""<footer><div class="wrap">
+  <div class="docs">{docs_links()}</div>
+  <div class="small">Побережный Даниил Борисович, плательщик налога на профессиональный доход, ИНН 744515571568. Связь: бот <a href="{BOT}">@FactChainStore_bot</a>, <a href="{CONTACT}">t.me/benbadben</a></div>
+  <div class="small">Исполнитель оказывает самостоятельные информационно-технологические услуги. Точные технические параметры и условия каждого тарифа указаны в карточке услуги в Telegram-боте до оплаты.</div>
+</div></footer>
+"""
+
+
+def document(slug):
+    title, lead, parts = legal.PAGES[slug]
+    body = ''.join(parts)
+    others = ''.join('<a href="/%s">%s</a>' % (key, name) for key, name in NAV_DOCS if key != slug)
+    return (HEAD % (esc(title) + ': FactChain Store', esc(lead)) + top('<a href="/">Главная</a>' + others) + f"""<main class="wrap doc">
+  <h1>{esc(title)}</h1>
+  <p class="date">{legal.UPDATED_PURCHASE if slug in ('offer', 'terms', 'refund') else legal.UPDATED}</p>
+  {body}
+</main>
+""" + FOOT + '</body>\n</html>\n')
+
+
+def render():
+    steps = ''.join('<li>%s</li>' % esc(step) for step in STEPS)
+    faq = ''.join('<details><summary>%s</summary><p>%s</p></details>' % (esc(q), a) for q, a in FAQ)
+    why = ''.join('<div class="why"><h3>%s</h3><p>%s</p></div>' % (esc(t), esc(d)) for t, d in WHY)
+    return (HEAD % ('FactChain Store. ISP-прокси и сопровождение онлайн-сервисов',
+                    'Статические ISP-прокси с готовыми профилями и сопровождение онлайн-сервисов.')
+            + '<div id="legacy-storefront">'
+            + top('<a href="#catalog">Каталог</a><a href="#how">Как заказать</a><a href="/offer">Оферта</a><a href="/refund">Возврат</a><a href="#contacts">Контакты</a>')
+            + f"""<main>
+  <section class="hero"><div class="wrap">
+    <h1>ISP-прокси<br><span class="grad">и сопровождение онлайн-сервисов</span></h1>
+    <p class="lead">Статические IP с готовыми профилями для Pocket, Happ, браузеров и приложений с HTTP(S) и SOCKS5 <strong>от {texts.rub(youproxy.WEEK_PRICE_KOP)}</strong>. Технические условия указаны в карточке услуги.</p>
+    <p class="note">Выбор страны, срока и количества в Telegram-боте</p>
+    <div class="actions"><a class="btn big" href="{BOT}?start=site">Открыть магазин</a><a class="btn ghost big" href="#catalog">Каталог услуг</a></div>
+  </div></section>
+
+  <section id="catalog"><div class="wrap">
+    <h2>Каталог услуг</h2>
+    <p class="sub">Цены и описания те же, что в боте</p>
 {catalog()}
-  </section>
+  </div></section>
 
-  <section id="how">
-    <h2>Как купить</h2>
+  <section id="how"><div class="wrap">
+    <h2>Как это работает</h2>
+    <p class="sub">Заказ занимает пару минут</p>
     <ol class="steps">{steps}</ol>
-  </section>
+  </div></section>
 
-  <section id="faq">
+  <section><div class="wrap">
+    <h2>Почему это удобно</h2>
+    <div class="whys">{why}</div>
+  </div></section>
+
+  <section id="faq"><div class="wrap">
     <h2>Вопросы и ответы</h2>
     <div class="faq">{faq}</div>
-  </section>
+  </div></section>
 
-  <section id="contacts">
+  <section id="contacts"><div class="wrap">
     <h2>Контакты и реквизиты</h2>
     <div class="card">
       <p><b>Исполнитель:</b> Побережный Даниил Борисович, плательщик налога на профессиональный доход (самозанятый), ИНН 744515571568.</p>
       <p><b>Связь:</b> бот магазина <a href="{BOT}">@FactChainStore_bot</a> или Telegram <a href="{CONTACT}">t.me/benbadben</a>.</p>
-      <p class="docs">{docs}</p>
+      <p class="docs">{docs_links()}</p>
     </div>
-  </section>
+  </div></section>
+</main>
+""" + FOOT + '</div><div id="storefront-flow"></div>\n'
+            + SCRIPT + '<script type="module" src="/admin/assets/storefront.js"></script>\n</body>\n</html>\n')
 
-  <footer>
-    <div>{docs}</div>
-    <div>Побережный Даниил Борисович, ИНН 744515571568</div>
-  </footer>
-</div>
-<script>
-// Prices come from the shop itself, so a price change in the bot shows here without a rebuild.
-fetch('/pocket-shop/v1/catalog.json').then(function (r) {{ return r.ok ? r.json() : null; }}).then(function (data) {{
+
+SCRIPT = """<script>
+// Prices, texts and visibility come from the shop itself, so the owner's changes in the bot show here without a rebuild.
+fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
   if (!data) return;
-  data.products.forEach(function (p) {{
-    var node = document.querySelector('[data-price="' + p.id + '"]');
-    if (node) node.textContent = p.price_rub.toLocaleString('ru-RU').replace(/\\u00a0/g, ' ') + ' ₽';
-  }});
-}}).catch(function () {{}});
+  var shown = {};
+  data.products.forEach(function (p) {
+    if (p.section === 'chatgpt' || p.section === 'google-ai' || /^chatgpt-/.test(p.id)) return;
+    shown[p.id] = true;
+    var card = document.getElementById(p.id);
+    if (!card) {
+      var list = document.querySelector('#catalog .wrap');
+      if (!list) return;
+      card = document.createElement('article');
+      card.className = 'product';
+      card.id = p.id;
+      card.innerHTML = '<header><div><h3 data-f="title"></h3><p class="tagline" data-f="description"></p></div><div class="price" data-price></div></header><div class="cols"><div><h4>Как это работает</h4><ol data-f="steps"></ol></div><div><h4>Важно</h4><ul data-f="notes"></ul></div></div><div class="foot"><a class="btn" href="">Купить в Telegram</a></div>';
+      card.querySelector('a').href = 'https://t.me/FactChainStore_bot?start=buy_' + encodeURIComponent(p.id) + '__site';
+      list.appendChild(card);
+    }
+    var node = card.querySelector('[data-price]');
+    if (node) node.textContent = (p.starting_price_rub ? 'от ' : '') + (p.starting_price_rub || p.price_rub).toLocaleString('ru-RU').replace(/\\u00a0/g, ' ') + ' ₽';
+    var buy = card.querySelector('.foot a');
+    var stock = card.querySelector('[data-stock]');
+    if (!stock && buy) {
+      stock = document.createElement('span');
+      stock.setAttribute('data-stock', '');
+      buy.parentNode.insertBefore(stock, buy);
+    }
+    if (stock) stock.textContent = p.in_stock === false ? 'Нет в наличии' : (typeof p.available === 'number' ? 'В наличии ' + p.available + ' шт.' : '');
+    if (buy) buy.style.display = p.in_stock === false ? 'none' : '';
+    ['title', 'description'].forEach(function (f) {
+      var el = card.querySelector('[data-f="' + f + '"]');
+      if (el && p[f]) el.textContent = p[f];
+    });
+    ['steps', 'notes'].forEach(function (f) {
+      var el = card.querySelector('[data-f="' + f + '"]');
+      if (!el || !p[f] || !p[f].length) return;
+      el.textContent = '';
+      p[f].forEach(function (line) { var li = document.createElement('li'); li.textContent = line; el.appendChild(li); });
+    });
+  });
+  if (data.products.length) document.querySelectorAll('article.product[id]').forEach(function (card) {
+    if (!shown[card.id]) card.hidden = true;
+  });
+  observeStoreScreens();
+}).catch(function () {});
+var source = new URLSearchParams(location.search).get('utm_source') || 'site';
+if (!/^[A-Za-z0-9_-]{1,40}$/.test(source)) source = 'site';
+function shopEvent(event, options) {
+  var data = Object.assign({event: event, id: crypto.randomUUID(), source: source}, options || {});
+  return fetch('/pocket-shop/v1/telemetry', {method: 'POST', credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)}).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).catch(function () { return null; });
+}
+var observedScreens = new WeakSet();
+function observeStoreScreens() {
+    if (!window.crypto || !crypto.randomUUID || !('IntersectionObserver' in window)) return;
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting || entry.target.closest('[hidden]')) return;
+        var el = entry.target;
+        var id = el.classList.contains('product') ? 'web-product' : el.id === 'catalog' ? 'web-catalog' : 'web-home';
+        var sku = el.classList.contains('product') ? el.id : '';
+        var links = Array.from(el.querySelectorAll('a')).slice(0, 40).map(function (link, index) {
+          return {id: 'link-' + index, label: (link.textContent || '').trim().slice(0, 80)};
+        });
+        shopEvent('screen_view', {node: id, sku: sku, buttons: links});
+        observer.unobserve(el);
+      });
+    }, {threshold: 0.01});
+    document.querySelectorAll('#legacy-storefront .hero, #legacy-storefront #catalog, #legacy-storefront article.product[id]').forEach(function (el) {
+      if (!observedScreens.has(el)) { observedScreens.add(el); observer.observe(el); }
+    });
+}
+if (window.crypto && crypto.randomUUID) {
+  shopEvent('visit');
+  observeStoreScreens();
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest('a');
+    if (!link) return;
+    if (link.getAttribute('href') === '#catalog') {
+      shopEvent('catalog');
+      shopEvent('button_click', {node: 'web-home', button: 'catalog', direction: 'forward'});
+    }
+    var url;
+    try { url = new URL(link.href); } catch (_) { return; }
+    if (url.hostname !== 't.me' || url.pathname !== '/FactChainStore_bot') return;
+    var match = /^buy_([a-z0-9-]+)__site$/.exec(url.searchParams.get('start') || '');
+    if (!match && url.searchParams.get('start') !== 'site') return;
+    event.preventDefault();
+    var sku = match ? match[1] : '';
+    shopEvent('button_click', {node: sku ? 'web-product' : 'web-home', sku: sku, button: sku ? 'buy' : 'telegram', direction: 'forward'});
+    shopEvent(sku ? 'product' : 'visit', {sku: sku, link: true}).then(function (data) {
+      if (data && data.link) url.searchParams.set('start', sku ? 'buy_' + sku + '__' + data.link : 'site_' + data.link);
+      location.href = url.href;
+    });
+  });
+}
 </script>
-</body>
-</html>
 """
+
+WHY = (('Выдача в чате', 'Настройки подключения и уведомления о готовности приходят в Telegram-бота.'),
+       ('Понятные условия', 'Срок, цена, технические условия и что входит указаны в карточке услуги. Условия возврата описаны отдельной страницей.'),
+       ('Живая поддержка', 'Сообщение в чате бота сразу попадает в поддержку. Вопросы по заказу решаются там же.'))
+
+
+def write_all():
+    (HERE / 'index.html').write_text(render(), encoding='utf-8')
+    for slug in legal.PAGES:
+        page = document(slug)
+        (HERE / (slug + '.html')).write_text(page, encoding='utf-8')  # the old address stays alive
+        (HERE / slug).mkdir(exist_ok=True)
+        (HERE / slug / 'index.html').write_text(page, encoding='utf-8')  # /offer opens without a web server rule
 
 
 if __name__ == '__main__':
-    (HERE / 'index.html').write_text(render(), encoding='utf-8')
-    print('index.html written')
+    write_all()
+    print('pages written')

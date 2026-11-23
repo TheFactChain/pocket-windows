@@ -15,7 +15,8 @@ import logging
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, ReplyParameters
 
-from . import net, outbox, store, texts, tickets
+from . import assistant, net, outbox, store, texts, tickets
+from .assistant_desk import AssistantDesk
 from .texts import esc
 from .ui import kb
 
@@ -56,7 +57,7 @@ def dump_markup(markup):
     return markup.model_dump_json(exclude_none=True) if markup is not None else None
 
 
-class SupportDesk:
+class SupportDesk(AssistantDesk):
     """Mixed into Shop: needs bot, conn, cfg, now(), is_admin(), db(), warned."""
 
     # ----- the outbox: delivery that is not lost -----
@@ -70,7 +71,13 @@ class SupportDesk:
         return await self.flush(row)
 
     async def flush(self, row):
-        if row['key'].startswith('key:'):
+        if row['key'].startswith(('assistant:', 'owner-question:', 'supervisor:')):
+            async with self.assistant_lock:
+                current = self.conn.execute('SELECT * FROM outbox WHERE id=?', (row['id'],)).fetchone()
+                if current['status'] != 'pending':
+                    return current['status']
+                return await self._flush(current)
+        if row['key'].startswith(('key:', 'isp:')):
             async with self.activation_lock:
                 current = self.conn.execute('SELECT * FROM outbox WHERE id=?', (row['id'],)).fetchone()
                 if current['status'] != 'pending':
@@ -88,33 +95,61 @@ class SupportDesk:
                 return 'done'
             except Exception as caught:
                 error = caught
-                if attempt == 0 and verdict(caught) == 'thread' and payload.get('ticket'):
+                if attempt == 0 and verdict(caught) == 'thread' and payload.get('ticket') and row['kind'] != 'owner_question':
                     log.warning('topic of ticket %s is gone, making a new one: %s', payload['ticket'], caught)
                     await self.db(tickets.set_topic, payload['ticket'], None)
                     continue
                 break
+        if row['kind'] == 'owner_question' or payload.get('owner_private'):
+            await self.db(outbox.retry, row['id'], self.now(), type(error).__name__, True)
+            return 'queued'
+        secret_delivery = row['kind'] in ('isp_ready', 'isp_renewed')
+        error_detail = type(error).__name__ if secret_delivery else repr(error)
         if verdict(error) == 'retry':
-            if not await self.db(outbox.retry, row['id'], self.now(), repr(error), bool(payload.get('delivery_order'))):
+            if not await self.db(outbox.retry, row['id'], self.now(), error_detail, secret_delivery or bool(payload.get('delivery_order'))):
                 return 'queued'
         else:
-            await self.db(outbox.fail, row['id'], repr(error))
-        log.warning('not delivered %s: %s', row['key'], error)
+            await self.db(outbox.fail, row['id'], error_detail)
+        log.warning('not delivered %s: %s', row['key'], error_detail)
         await self.report_undelivered(row, payload, error)
         return 'failed'
 
     async def dispatch(self, row, p):
         kind, chat = row['kind'], self.cfg['support_chat']
-        if kind == 'text':
+        if row['key'].startswith(('isp:', 'pxr:', 'paid:', 'done:')):
+            oid = p.get('delivery_order') or p.get('order')
+            owner = store.order(self.conn, oid) if oid else None
+            if store.isp_paused(self.conn, owner['user_id'] if owner else p.get('chat')):
+                return
+        if kind == 'owner_question' or row['key'].startswith('assistant-note:'):
+            ticket = tickets.by_id(self.conn, p['ticket'])
+            if ticket and store.isp_paused(self.conn, ticket['user_id']):
+                return
+        if kind == 'owner_question':
+            return await self.deliver_owner_question(p, row['tries'])
+        elif kind == 'text':
+            if p.get('assistant_ticket'):
+                return await self.deliver_assistant(p)
             if p.get('delivery_order'):
                 order = store.order(self.conn, p['delivery_order'])
-                if order is None or order['status'] not in (store.PAID, store.TAKEN):
-                    return  # a refund or dispute cancels a queued key before it is sent
+                current = store.isp_request(self.conn, order['id']) if order and row['key'].startswith('isp:review:') else None
+                if order is None or (order['status'] not in (store.PAID, store.TAKEN)
+                                     and (not current or current['state'] != 'started')):
+                    return  # a refund cancels delivery, but the team still needs to reconcile a supplier charge
             markup = InlineKeyboardMarkup.model_validate_json(p['markup']) if p.get('markup') else None
             token = net.RETRY_IN_OUTBOX.set(bool(p.get('delivery_order')))
             try:
-                await self.bot.send_message(p['chat'], p['text'], reply_markup=markup)
+                await self.bot.send_message(p['chat'], p['text'], reply_markup=markup,
+                                            **({'parse_mode': None} if p.get('owner_private') or p.get('plain') else {}))
             finally:
                 net.RETRY_IN_OUTBOX.reset(token)
+        elif kind == 'isp_ready':
+            await self.send_isp_ready(row, p)
+        elif kind == 'isp_renewed':
+            await self.send_isp_renewed(row, p)
+        elif kind == 'broadcast':
+            markup = InlineKeyboardMarkup.model_validate_json(p['markup']) if p['markup'] else None
+            await self.bot.send_message(p['chat'], p['text'], reply_markup=markup)
         elif kind == 'copy':
             await self.bot.copy_message(p['chat'], p['from'], p['id'])
         elif kind == 'topic_note':
@@ -135,7 +170,7 @@ class SupportDesk:
 
     async def report_undelivered(self, row, p, error):
         """The team learns about a message that did not reach the buyer; for a message that did not reach the team there is only the log."""
-        if row['kind'] not in ('text', 'copy'):
+        if row['kind'] not in ('text', 'copy', 'isp_ready', 'isp_renewed') or p.get('owner_private'):
             return
         reason = 'покупатель заблокировал бота' if isinstance(error, TelegramForbiddenError) else 'Telegram не принял сообщение'
         try:
@@ -167,7 +202,7 @@ class SupportDesk:
         state = 'closed' if ticket['status'] == 'closed' else ('answered' if ticket['last_out'] > ticket['last_in'] else 'new')
         waiting = [row['title'] for row in self.conn.execute('SELECT title FROM orders WHERE user_id=? AND status IN (?,?,?) ORDER BY created_at',
                                                              (ticket['user_id'], store.PAID, store.TAKEN, store.REVIEW))]
-        order = ' · 💰 %s' % ', '.join(waiting) if waiting and state != 'closed' else ''
+        order = ', 💰 %s' % ', '.join(waiting) if waiting and state != 'closed' else ''
         return ('%s №%d %s%s' % (ICON[state], ticket['id'], self.buyer_label(ticket['user_id']), order))[:120]
 
     def card_text_for(self, ticket):
@@ -180,7 +215,8 @@ class SupportDesk:
         tid = ticket['id']
         if ticket['status'] == 'closed':
             return kb([('Открыть снова', 'tk:reopen:%d' % tid)])
-        return kb([('Закрыть', 'tk:close:%d' % tid)])
+        control = ('Ответить самому', 'tk:human:%d' % tid) if ticket['assistant_mode'] == 'auto' else ('Вернуть поддержку', 'tk:auto:%d' % tid)
+        return kb([('Закрыть', 'tk:close:%d' % tid)], [control])
 
     async def refresh_ticket(self, ticket):
         """Topic name and card show the current state; a failure here never blocks the conversation."""
@@ -253,16 +289,25 @@ class SupportDesk:
     async def relay_to_support(self, message, subject, note=''):
         """The buyer's message is written down first, then sent to the topic of their ticket (a new ticket gets a topic and a card)."""
         user, now = message.from_user, self.now()
-        ticket, kind = await self.db(tickets.for_message, user.id, subject, now)
-        name_before = self.topic_name(ticket)
-        await self.db(tickets.note_in, ticket['id'], now)  # the waiting timer runs even if Telegram is down right now
+        content = message.text or message.caption or 'Покупатель прислал вложение.'
+        async with self.assistant_lock:
+            ticket, kind = await self.db(tickets.for_message, user.id, subject, now)
+            escalate = ticket['assistant_mode'] == 'auto' and assistant.requires_human(content)
+            added = await self.db(assistant.add_message, ticket['id'], 'user', 'in:%d:%d' % (user.id, message.message_id),
+                                  content, now, '', self.media_descriptor(message), escalate)
+            handoff = added and escalate
+            name_before = self.topic_name(ticket)
+            await self.db(tickets.note_in, ticket['id'], now)  # also serializes a new question with automatic closure
         fresh = tickets.by_id(self.conn, ticket['id'])
         if kind == 'existing' and self.topic_name(fresh) != name_before:
             await self.refresh_ticket(fresh)  # an answered topic waits for the team again
         await self.send_out('in:%d:%d' % (user.id, message.message_id), 'copy_in',
                             {'ticket': ticket['id'], 'from': user.id, 'id': message.message_id, 'reopen': kind == 'reopened',
                              'note': note if kind == 'existing' else ''})
-        if kind == 'new':
+        if handoff:
+            await self.send_out('handoff:%d:%d' % (ticket['id'], message.message_id), 'text',
+                                {'chat': user.id, 'text': 'Зафиксировал обращение и передал его человеку. Ответ придёт в этот чат.'})
+        elif kind == 'new':
             await message.answer(texts.ticket_opened(ticket))
         elif kind == 'reopened':
             await message.answer(texts.ticket_reopened(ticket))
@@ -288,6 +333,8 @@ class SupportDesk:
             log.debug('note not sent', exc_info=True)
 
     async def on_owner_reply(self, message: Message):
+        if await self.handle_owner_advice(message):
+            return
         if message.from_user is None or message.from_user.is_bot or not self.is_admin(message.from_user.id):
             return
         text = message.text or message.caption or ''
@@ -298,8 +345,12 @@ class SupportDesk:
             return await self.deliver_by_reply(message)
         admin, now = message.from_user, self.now()
         await self.db(tickets.touch_staff, admin.id, admin.full_name, admin.username, now)
+        self.remember_file(message, ticket['user_id'])
         if ticket['status'] != 'open':
             return await self.warn(ticket, now, 'Обращение закрыто, покупателю это не уйдёт. Нажми «Открыть снова» на карточке.')
+        async with self.assistant_lock:
+            await self.db(assistant.set_mode, ticket['id'], 'human', now)
+        await self.db(assistant.add_message, ticket['id'], 'human', 'out:%d:%d' % (message.chat.id, message.message_id), text, now)
         name_before = self.topic_name(ticket)
         status = await self.send_out('out:%d:%d' % (message.chat.id, message.message_id), 'copy',
                                      {'chat': ticket['user_id'], 'from': message.chat.id, 'id': message.message_id})
@@ -316,6 +367,7 @@ class SupportDesk:
         row = self.conn.execute('SELECT id, user_id FROM orders WHERE card_msg=?', (reply.message_id,)).fetchone() if reply else None
         if row is None:
             return
+        self.remember_file(message, row['user_id'])
         status = await self.send_out('out:%d:%d' % (message.chat.id, message.message_id), 'copy',
                                      {'chat': row['user_id'], 'from': message.chat.id, 'id': message.message_id})
         if status == 'failed':
@@ -371,6 +423,10 @@ class SupportDesk:
                 log.debug('topic not reopened', exc_info=True)
             await self.refresh_ticket(ticket)
             await self.note_in_topic(ticket, '🔄 Открыто снова: %s.' % mention(admin.id, admin.full_name))
+        elif action in ('human', 'auto'):
+            async with self.assistant_lock:
+                await self.db(assistant.set_mode, ticket['id'], action, now)
+            await self.refresh_ticket(tickets.by_id(self.conn, ticket['id']))
         await call.answer()
 
     # ----- overview and reminders -----
@@ -391,7 +447,15 @@ class SupportDesk:
     async def nudge_waiting(self):
         """A buyer who waited too long gets the team's attention once: the person in charge, or everybody if nobody is."""
         for ticket in await self.db(tickets.waiting, self.now(), self.cfg['nudge_minutes']):
-            await self.note_in_topic(ticket, texts.nudge(self.cfg['nudge_minutes'], self.team_mentions(ticket)))
+            if store.isp_paused(self.conn, ticket['user_id']) or ticket['assistant_mode'] in ('bug', 'consult'):
+                continue  # the owner already received the evidence; repeated messages must not create repeated pings
+            if self.assistant_enabled() and ticket['assistant_mode'] == 'auto':
+                continue  # owner notifications are reserved for a bug with quoted diagnostic evidence
+            mentions = self.team_mentions(ticket)
+            if ticket['assistant_mode'] == 'bug':
+                owner = self.cfg.get('bug_admin')
+                mentions = mention(owner, tickets.staff_name(self.conn, owner)) if owner else ''
+            await self.note_in_topic(ticket, texts.nudge(self.cfg['nudge_minutes'], mentions))
             await self.db(tickets.mark_nudged, ticket['id'])
 
     async def clean_topics(self):
@@ -402,6 +466,8 @@ class SupportDesk:
         known = {t['id'] for t in rows}
         rows += [t for t in await self.db(tickets.surplus_topics, now, self.cfg.get('topic_limit', 400)) if t['id'] not in known]
         for ticket in rows:
+            if store.isp_paused(self.conn, ticket['user_id']):
+                continue
             try:
                 await self.bot.delete_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
             except Exception as error:

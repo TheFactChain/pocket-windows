@@ -185,9 +185,19 @@ class PayAnyWayTests(ShopCase):
         query = {key: values[0] for key, values in urllib.parse.parse_qs(parts.query).items()}
         self.assertEqual((ext_id, parts.scheme, parts.netloc, parts.path), (None, 'https', 'www.payanyway.ru', '/assistant.htm'))
         self.assertEqual((query['MNT_ID'], query['MNT_TRANSACTION_ID'], query['MNT_AMOUNT'], query['MNT_TEST_MODE']), ('42152249', 'abc-1', '900.00', '0'))
-        self.assertEqual((query['paymentSystem.unitId'], query['paymentSystem.limitIds']), ('sbpc2b', 'sbpc2b'))
+        self.assertEqual(query['paymentSystem.limitIds'], 'card,sbpc2b')
+        self.assertNotIn('paymentSystem.unitId', query)
         self.assertEqual(query['MNT_SIGNATURE'], hashlib.md5(('42152249abc-1900.00RUB' + '' + '0' + self.CODE).encode()).hexdigest())
         self.assertNotIn(self.CODE, url)
+
+    def test_an_existing_sbp_invoice_keeps_its_signature_and_offers_card(self):
+        _, old_url = providers.PayAnyWay('42152249', self.CODE, 'sbpc2b').create('abc-1', 'Proxy', 90000, {}, {})
+        old_query = urllib.parse.parse_qs(urllib.parse.urlsplit(old_url).query)
+        new_query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.make().form_methods(old_url)).query)
+        self.assertEqual(new_query['MNT_SIGNATURE'], old_query['MNT_SIGNATURE'])
+        self.assertEqual(new_query['MNT_TRANSACTION_ID'], old_query['MNT_TRANSACTION_ID'])
+        self.assertEqual(new_query['paymentSystem.limitIds'], ['card,sbpc2b'])
+        self.assertNotIn('paymentSystem.unitId', new_query)
 
     def test_amounts_keep_two_decimals_for_the_signature(self):
         _, url = self.make().create('abc-1', 'x', 55050, {}, {})

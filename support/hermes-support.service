@@ -1,0 +1,40 @@
+# managed: wcp-8pz
+[Unit]
+Description=Pocket Windows support Hermes (Sol customer, Terra supervisor, no tools)
+After=network-online.target hermes-support-inference.service
+Requires=hermes-support-inference.service
+
+[Service]
+Type=simple
+User=hermes-support
+Group=hermes-support
+WorkingDirectory=/opt/hermes-support
+Environment=HOME=/var/lib/hermes-support HERMES_HOME=/var/lib/hermes-support PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/hermes-support/hermes-agent:/opt/hermes-support/hermes-agent/venv/lib/python3.11/site-packages
+ExecStart=/opt/hermes-support/python/bin/python3.11 -B /opt/hermes-support/runtime.py
+LoadCredential=support-agent-key:/etc/hermes-support/support-agent-key
+LoadCredential=support-inference-key:/etc/hermes-support/support-inference-key
+StateDirectory=hermes-support
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/hermes/.hermes/hermes-agent:/opt/hermes-support/hermes-agent
+BindReadOnlyPaths=/home/hermes/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu:/opt/hermes-support/python
+InaccessiblePaths=-/opt/hermes-support/hermes-agent/.env -/opt/hermes-support/hermes-agent/.git
+ReadWritePaths=/var/lib/hermes-support
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=1G
+TasksMax=80
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

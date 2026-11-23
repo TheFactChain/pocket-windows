@@ -16,6 +16,21 @@ def build_module():
 
 
 class SiteTests(unittest.TestCase):
+    def test_site_offers_claude_and_other_available_products(self):
+        html = build_module().render()
+        self.assertIn('Запрос на верификацию Claude (KYC)', html)
+        self.assertIn('buy_claude-kyc', html)
+        self.assertIn('250 ₽', html)
+        self.assertNotIn('buy_claude-pro', html)
+        self.assertNotIn('SessionKey', html)
+        self.assertNotIn('подписки ChatGPT и Claude', html)
+        self.assertNotIn('·', html)
+        self.assertNotIn('buy_chatgpt-plus', html)
+        self.assertNotIn('buy_windows-11-pro', html)
+        self.assertNotIn('chatgpt.com/api/auth/session', html)
+        self.assertIn("p.section === 'chatgpt'", html)
+        self.assertIn('buy_proxy', html)
+
     def test_index_is_up_to_date_with_the_product_texts(self):
         self.assertEqual((SITE / 'index.html').read_text(encoding='utf-8'), build_module().render(),
                          'run shop-bot/site/build.py after changing shop/seed.py')
@@ -34,11 +49,59 @@ class SiteTests(unittest.TestCase):
                 self.assertTrue((SITE / name).exists(), '%s links to missing %s' % (page.name, target))
 
     def test_documents_carry_the_seller_details(self):
-        for name in ('offer.html', 'privacy.html'):
+        for name in ('offer.html', 'privacy.html', 'terms.html'):
             text = (SITE / name).read_text(encoding='utf-8')
             self.assertIn('744515571568', text)
             self.assertIn('t.me/benbadben', text)
 
+    def test_the_bot_document_links_open_pages_that_exist_at_the_clean_and_old_address(self):
+        from shop import seed
+        for name, url in seed.DOCS:
+            path = url.replace(seed.SITE, '')
+            self.assertTrue((SITE / path.lstrip('/') / 'index.html').exists(), name)
+            self.assertTrue((SITE / (path.lstrip('/') + '.html')).exists(), name)
+
+    def test_proxy_policy_is_published_in_both_document_addresses(self):
+        build = build_module()
+        for slug in ('offer', 'terms', 'refund'):
+            expected = build.document(slug)
+            for page in (SITE / (slug + '.html'), SITE / slug / 'index.html'):
+                self.assertEqual(page.read_text(encoding='utf-8'), expected)
+        refund = build.document('refund')
+        for phrase in ('24 часа', 'позже', 'бесплатно', 'ipinfo.io', 'ip2location.com', 'не позднее 10', 'права потребителя'):
+            self.assertIn(phrase, refund)
+        offer = build.document('offer')
+        self.assertIn('не является обязательным условием для обращения в суд', offer)
+        self.assertIn('карточке услуги', offer)
+
+    def test_documents_have_no_placeholders_or_dead_contacts(self):
+        build = build_module()
+        for slug in ('offer', 'terms', 'refund', 'privacy'):
+            text = build.document(slug)
+            self.assertNotIn('[', text.split('<main')[-1], slug)  # unfilled template fields like [ДД.ММ.2026]
+            self.assertNotIn('support@polove.ru', text, slug)  # no mailbox on the domain yet
+            self.assertNotIn('Обязательный досудебный', text, slug)
+            self.assertIn('t.me/benbadben', text, slug)
+        privacy = build.document('privacy')
+        self.assertIn('OpenAI', privacy)
+        self.assertIn('трансграничная', privacy)
+
+    def test_document_dates_match_published_revisions(self):
+        build = build_module()
+        for slug in ('offer', 'terms', 'refund'):
+            self.assertIn('Редакция от 23 ноября 2026 года.', build.document(slug))
+        privacy = build.document('privacy')
+        self.assertIn('Редакция от 23 ноября 2026 года.', privacy)
+        self.assertIn('factchain_visit', privacy)
+        for page in (SITE / 'privacy.html', SITE / 'privacy' / 'index.html'):
+            self.assertEqual(page.read_text(encoding='utf-8'), privacy)
+
+    def test_documents_have_no_python_leftovers(self):
+        for page in (SITE / name for name in ('offer.html', 'terms.html', 'privacy.html', 'refund.html')):
+            text = page.read_text(encoding='utf-8')
+            self.assertNotIn("', '", text, page.name)
+            self.assertNotIn("('", text.split('<main')[-1], page.name)
 
 if __name__ == '__main__':
     unittest.main()
+

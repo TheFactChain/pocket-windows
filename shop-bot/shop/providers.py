@@ -8,11 +8,13 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from decimal import Decimal
+from xml.etree import ElementTree
 
 
 class ProviderError(Exception):
@@ -24,16 +26,18 @@ class BadNotification(Exception):
 
 
 @dataclass
-class Notice:
-    pid: str = None
-    ext_id: str = None
-
-
-@dataclass
 class PayState:
     status: str  # success, failed, disputed, pending
     amount_kop: int = 0
     currency: str = 'RUB'
+
+
+@dataclass
+class Notice:
+    pid: str = None
+    ext_id: str = None
+    operation_id: str = None
+    state: PayState = None
 
 
 def kopecks(value):
@@ -201,15 +205,14 @@ class PayAnyWay:
     The Pay URL notification is signed with the same code, so a valid signature is the proof of payment: there is no status
     request without the account's web service password, and a signed notice is verified before it is believed.
     """
-    name, label = 'payanyway', 'СБП'
+    name, label = 'payanyway', 'Карта или СБП'
     FORM = 'https://www.payanyway.ru/assistant.htm'
     ack = 'SUCCESS'  # the text MONETA.RU waits for; anything else makes it repeat the notice for a day
 
-    def __init__(self, account, code, methods='sbpc2b'):
+    def __init__(self, account, code, methods='card,sbpc2b'):
         if not (account and code):
             raise ValueError('PayAnyWay needs the account number and the integrity code.')
         self.account, self.code, self.methods = str(account), code, methods
-        self.verified = {}  # pid -> PayState of a notice whose signature was checked, until the check of that payment uses it
 
     def _sign(self, *parts):
         return hashlib.md5((''.join(parts) + self.code).encode('utf-8')).hexdigest()
@@ -219,10 +222,23 @@ class PayAnyWay:
         query = {'MNT_ID': self.account, 'MNT_TRANSACTION_ID': pid, 'MNT_AMOUNT': amount, 'MNT_CURRENCY_CODE': 'RUB',
                  'MNT_TEST_MODE': '0', 'MNT_DESCRIPTION': title[:150],
                  'MNT_SIGNATURE': self._sign(self.account, pid, amount, 'RUB', '', '0')}
-        if self.methods:
-            query['paymentSystem.unitId'] = self.methods.split(',')[0]
-            query['paymentSystem.limitIds'] = self.methods
+        self._set_form_methods(query)
         return None, self.FORM + '?' + urllib.parse.urlencode(query)
+
+    def _set_form_methods(self, query):
+        query.pop('paymentSystem.unitId', None)
+        query.pop('paymentSystem.limitIds', None)
+        if self.methods:
+            query['paymentSystem.limitIds'] = self.methods
+            if ',' not in self.methods:
+                query['paymentSystem.unitId'] = self.methods
+
+    def form_methods(self, url):
+        if not url or not url.startswith(self.FORM + '?'):
+            return url
+        query = dict(urllib.parse.parse_qsl(url.split('?', 1)[1], keep_blank_values=True))
+        self._set_form_methods(query)
+        return self.FORM + '?' + urllib.parse.urlencode(query)
 
     def parse(self, headers, body):
         """body is the form body of a POST or the query string of a GET."""
@@ -236,9 +252,44 @@ class PayAnyWay:
         expected = self._sign(account, pid, operation, amount, currency, fields.get('MNT_SUBSCRIBER_ID', ''), test)
         if account != self.account or not hmac.compare_digest(signature.encode(), expected.encode()):
             raise BadNotification('bad signature')
-        # a test payment proves the setup works but is never money
-        self.verified[pid] = PayState('pending' if test != '0' else 'success', kopecks(amount), currency)
-        return Notice(pid=pid)
+        # A signed test notification must not record money or request a receipt.
+        state = PayState('pending' if test != '0' else 'success', kopecks(amount), currency)
+        if not operation.strip():
+            raise BadNotification('missing operation number')
+        return Notice(pid=pid, operation_id=operation, state=state)
 
     def check(self, payment):
-        return self.verified.pop(payment['pid'], None) or PayState('pending')
+        return PayState('pending')
+
+    def receipt_response(self, pid, title, amount_kop, quantity, *, customer_email=None):
+        from .receipt_email import normalize_receipt_email
+
+        name = ' '.join(re.sub(r"""["'«»&$#\\/<>\x00-\x1f\x7f-\x9f]""", ' ', title).split())[:128].rstrip()
+        name = name or 'Заказ FactChainStore'
+        # Split a discounted total between two unit prices, preserving every kopeck.
+        quantity = min(max(1, quantity), amount_kop)
+        unit_price, extra = divmod(amount_kop, quantity)
+        inventory = [
+            {'name': name, 'price': price / 100, 'quantity': units, 'measure': 'unit',
+             'pm': 'full_payment', 'po': 'service', 'vatTag': '1105'}
+            for price, units in ((unit_price, quantity - extra), (unit_price + 1, extra)) if units
+        ]
+        root = ElementTree.Element('MNT_RESPONSE')
+        fields = {
+            'MNT_ID': self.account,
+            'MNT_TRANSACTION_ID': pid,
+            'MNT_RESULT_CODE': '200',
+            'MNT_SIGNATURE': self._sign('200', self.account, pid),
+        }
+        for key, value in fields.items():
+            ElementTree.SubElement(root, key).text = value
+        attributes = ElementTree.SubElement(root, 'MNT_ATTRIBUTES')
+        attribute = ElementTree.SubElement(attributes, 'ATTRIBUTE')
+        ElementTree.SubElement(attribute, 'KEY').text = 'INVENTORY'
+        ElementTree.SubElement(attribute, 'VALUE').text = json.dumps(inventory, ensure_ascii=False)
+        email = normalize_receipt_email(customer_email)
+        if email is not None:
+            attribute = ElementTree.SubElement(attributes, 'ATTRIBUTE')
+            ElementTree.SubElement(attribute, 'KEY').text = 'CUSTOMER'
+            ElementTree.SubElement(attribute, 'VALUE').text = email
+        return ElementTree.tostring(root, encoding='utf-8', xml_declaration=True)

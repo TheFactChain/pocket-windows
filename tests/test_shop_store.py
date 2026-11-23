@@ -181,11 +181,11 @@ class StoreTests(unittest.TestCase):
     def test_products_are_grouped_by_section_in_catalog_order_and_unknown_ones_go_last(self):
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
         store.save_product(self.conn, 'extra', 'Extra', 100, NOW, section='nope')
-        store.run(self.conn, "UPDATE products SET active=0 WHERE sku='proxy'")
+        store.run(self.conn, "UPDATE products SET active=0 WHERE sku LIKE 'proxy%'")
         groups = store.grouped(self.conn)
         self.assertEqual([(g['key'], [p['sku'] for p in g['items']]) for g in groups],
-                         [('chatgpt', ['chatgpt-plus', 'chatgpt-go']), ('claude', ['claude-pro']),
-                          ('windows', ['windows-11-pro']), ('other', ['extra'])])
+                         [('chatgpt', ['chatgpt-plus', 'chatgpt-go']), ('claude', ['claude-pro', 'claude-kyc']),
+                          ('other', ['extra'])])
 
     def test_unpaid_orders_are_not_kept_but_paid_ones_are(self):
         other = store.create_order(self.conn, 7, 'claude-pro', 'x', NOW + store.ORDER_TTL * 5)  # a second, later order stays pending

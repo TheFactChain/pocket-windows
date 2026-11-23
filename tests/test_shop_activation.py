@@ -24,19 +24,19 @@ KEY = 'W269N-WFGWX-YVC9B-4J6C9-T83GX'
 
 
 class ActivationCatalog(unittest.TestCase):
-    def test_the_catalog_offers_the_key_for_150_rubles_with_the_license_disclosure_before_payment(self):
+    def test_the_catalog_keeps_history_but_disables_windows_sales(self):
         conn = db.connect(':memory:')
         self.addCleanup(conn.close)
         store.seed_products(conn, seed.PRODUCTS, NOW)
         item = store.product(conn, SKU)
-        self.assertIsNotNone(item, 'Windows must be a seeded product, available after every restart')
+        self.assertIsNotNone(item, 'Windows must remain in the database for existing orders')
         self.assertEqual((item['price_kop'], item['period_days'], item['ask']), (15000, 0, ''))
-        self.assertIn(SKU, [p['sku'] for group in store.grouped(conn) for p in group['items']])
+        self.assertFalse(item['active'])
+        self.assertNotIn(SKU, [p['sku'] for group in store.grouped(conn) for p in group['items']])
         card = texts.product(item)
         self.assertIn('150 ₽', card)
-        self.assertIn('лицензия Windows не входит', card.split('<blockquote expandable>')[0])
-        public = next(p for p in store.catalog(conn, NOW)['products'] if p['id'] == SKU)
-        self.assertEqual(public['price_rub'], 150)
+        self.assertIn('а не покупка лицензии Microsoft', card)
+        self.assertNotIn(SKU, [p['id'] for p in store.catalog(conn, NOW)['products']])
         self.assertNotIn(KEY, card, 'the delivery stays in the paid order message')
 
 
@@ -47,6 +47,8 @@ class ActivationDelivery(unittest.TestCase):
         self.path = str(Path(self.folder.name) / 'shop.sqlite')
         self.conn = db.connect(self.path)
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku=?", (SKU,))  # prepare a historical order fixture
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.fake = FlakyBot()
         self.clock = NOW

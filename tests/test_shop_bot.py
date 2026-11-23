@@ -1,12 +1,20 @@
 """Bot screens with a fake Telegram. Needs aiogram (installed on the server, not in the project runtime), so it is skipped without it."""
 import asyncio
+import hashlib
+import hmac
 import itertools
+import json
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import AsyncMock, MagicMock, patch
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 for folder in (ROOT / 'shop-bot', ROOT):
@@ -15,7 +23,7 @@ try:
     import aiogram  # noqa: F401
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
     from aiogram.methods import GetUpdates, SendMessage
-    from shop import bot as botmod, db, emoji, net, outbox, providers as prov, seed, service, store, texts, tickets, ui
+    from shop import bot as botmod, checkout_terms, db, emoji, net, outbox, providers as prov, seed, service, store, texts, tickets, ui
     HAVE = True
 except ImportError:
     HAVE = False
@@ -30,10 +38,18 @@ CFG_SBP = dict(CFG, sbp_phone='+79193514358')
 class FakeBot:
     def __init__(self):
         self.sent, self.copied, self.calls, self.topics = [], [], [], 0
+        self.albums = []
+
+    async def get_chat_member(self, chat_id, user_id):
+        return SimpleNamespace(status='member')
 
     async def send_message(self, chat_id, text, **kw):
         self.sent.append((chat_id, text, kw))
         return SimpleNamespace(message_id=5)
+
+    async def send_media_group(self, chat_id, media, **kw):
+        self.albums.append((chat_id, media, kw))
+        return [SimpleNamespace(message_id=5 + index) for index in range(len(media))]
 
     async def copy_message(self, chat_id, from_chat_id, message_id, **kw):
         self.copied.append((chat_id, from_chat_id, message_id, kw))
@@ -124,6 +140,7 @@ class BotScreens(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.conn = db.connect(str(Path(self.dir.name) / 'shop.sqlite'))
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.fake = FakeBot()
         self.shop = botmod.Shop(self.fake, self.conn, {}, CFG_SBP)
@@ -135,21 +152,119 @@ class BotScreens(unittest.TestCase):
     def run_(self, coroutine):
         return asyncio.run(coroutine)
 
-    def buy(self, sku='claude-pro'):
+    def buy(self, sku='chatgpt-go'):
         target = Target(data='b:%s:' % sku)
         self.run_(self.shop.on_buy(target))
         return store.user_orders(self.conn, 7)[0], target
 
-    def test_start_removes_the_old_bottom_menu_and_shows_one_menu_with_the_support_button_last(self):
+    def test_start_removes_the_old_bottom_menu_and_greets_with_the_main_menu(self):
         target = Target()
         self.run_(self.shop.on_start(target, SimpleNamespace(args=None)))
         self.assertIsInstance(target.shown[-2][1]['reply_markup'], botmod.ReplyKeyboardRemove)
-        self.assertEqual([b[1] for b in buttons(target)], ['sec:chatgpt', 'sec:claude', 'sec:proxy', 'sec:windows', 'sup'])
-        self.assertEqual(buttons(target)[-1][0], 'Тех. поддержка')
+        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:home', 'cat', 'prof', 'sup:home', 'info'])
+        self.assertIn('Привет', target.shown[-1][0])
+
+    def test_the_same_shop_banner_stays_above_the_storefront_screens(self):
+        folder = Path(self.dir.name)
+        self.shop.cfg = dict(self.shop.cfg, banners=folder)
+        home = folder / 'home.png'
+        home.touch()
+        self.assertEqual(self.shop.banner('catalog'), home)
+        cover = folder / 'store-front.png'
+        cover.touch()
+        (folder / 'catalog.png').touch()
+        for screen in ('home', 'catalog', 'profile', 'proxy'):
+            self.assertEqual(self.shop.banner(screen), cover)
+
+    def test_the_catalog_lists_the_sections_and_goes_home(self):
+        target = Target(data='cat')
+        self.run_(self.shop.on_catalog(target))
+        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:', 'sec:chatgpt', 'sec:claude', 'home'])
+
+    def test_the_profile_shows_the_id_purchases_and_the_bonus_balance(self):
+        order = store.create_order(self.conn, 7, 'proxy', '', NOW)
+        store.run(self.conn, "UPDATE orders SET status='paid' WHERE id=?", (order['id'],))
+        store.run(self.conn, "INSERT INTO ledger(user_id, delta_kop, kind, order_id, ts) VALUES (7, 4500, 'bonus', 'x', ?)", (NOW,))
+        target = Target(data='prof')
+        self.run_(self.shop.on_profile(target))
         text = target.shown[-1][0]
-        self.assertIn('Меню', text)
-        self.assertNotIn('Каталог', text)
-        self.assertIn('пиши боту прямо в чат', text)
+        for part in ('<code>7</code>', 'Покупок: 1', texts.rub(order['amount_kop']), texts.rub(4500)):
+            self.assertIn(part, text)
+        self.assertEqual([b[1] for b in buttons(target)], ['pxs', 'orders', 'promo', 'ref', 'receipt-email', 'home'])
+        orders = Target(data='orders')
+        self.run_(self.shop.on_orders(orders))
+        self.assertEqual(buttons(orders)[-1][1], 'prof')
+
+    def test_the_promo_button_asks_for_a_code_and_the_next_message_applies_it(self):
+        target = Target(data='promo')
+        self.run_(self.shop.on_promo(target))
+        self.assertIn('Отправь промокод', target.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(target)], ['prof'])
+        wrong = Target(text='nope')
+        self.run_(self.shop.on_private_message(wrong))
+        self.assertIn('Такого промокода нет', wrong.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(wrong)], ['promo', 'prof'])
+        self.run_(self.shop.on_promo(Target(data='promo')))
+        right = Target(text='pocketandroid')
+        self.run_(self.shop.on_private_message(right))
+        self.assertIn('Промокод <b>PocketAndroid</b> применён', right.shown[-1][0])
+        card = Target(data='p:chatgpt-go:')
+        self.run_(self.shop.on_product(card))
+        self.assertIn('Промокод PocketAndroid: скидка %s' % texts.rub(18000), card.shown[-1][0])
+        self.assertIn(texts.rub(42000), buttons(card)[0][0])
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 0, 'the code is not a question for support')
+
+    def test_the_referral_screen_has_the_personal_link_and_a_share_button(self):
+        shop = botmod.Shop(self.fake, self.conn, {}, dict(CFG_SBP, bot_username='FactChainStore_bot'))
+        target = Target(data='ref')
+        self.run_(shop.on_referral(target))
+        self.assertIn('https://t.me/FactChainStore_bot?start=r_7', target.shown[-1][0])
+        self.assertIn('3%', target.shown[-1][0])
+        share = buttons(target)[0][1]
+        self.assertTrue(share.startswith('https://t.me/share/url?url=https%3A%2F%2Ft.me%2FFactChainStore_bot'), share)
+        self.assertEqual(buttons(target)[1][1], 'prof')
+
+    def test_the_rules_screen_lists_only_documents_and_back(self):
+        target = Target(data='info')
+        self.run_(self.shop.on_info(target))
+        data = [b[1] for b in buttons(target)]
+        self.assertEqual(set(data[:-1]), {url for _, url in seed.DOCS})
+        self.assertEqual(data[-1], 'home')
+
+    def test_a_start_link_with_a_referrer_binds_a_new_buyer_once(self):
+        target = Target(user_id=8)
+        self.run_(self.shop.on_start(target, SimpleNamespace(args='r_7')))
+        self.assertEqual(self.conn.execute('SELECT referrer_id FROM users WHERE id=8').fetchone()[0], 7)
+        self.run_(self.shop.on_start(Target(user_id=8), SimpleNamespace(args='r_1')))
+        self.assertEqual(self.conn.execute('SELECT referrer_id FROM users WHERE id=8').fetchone()[0], 7)
+        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:home', 'cat', 'prof', 'sup:home', 'info'])
+
+    def test_bonuses_lower_the_price_on_the_card_and_pay_all_of_it_at_once(self):
+        store.run(self.conn, "INSERT INTO ledger(user_id, delta_kop, kind, order_id, ts) VALUES (7, 50000, 'bonus', 'x', ?)", (NOW,))
+        target = Target(data='p:chatgpt-plus:')
+        self.run_(self.shop.on_product(target))
+        self.assertIn('Спишем бонусами %s' % texts.rub(50000), target.shown[-1][0])
+        self.assertIn(texts.rub(130000), buttons(target)[0][0])
+        store.run(self.conn, "UPDATE ledger SET delta_kop=500000")
+        target = Target(data='p:chatgpt-plus:')
+        self.run_(self.shop.on_product(target))
+        self.assertEqual(buttons(target)[0], ('Оплатить бонусами', 'bb:chatgpt-plus:'))
+        self.run_(self.shop.on_bonus_buy(Target(data='bb:chatgpt-plus:')))
+        order = store.user_orders(self.conn, 7)[0]
+        self.assertEqual((order['status'], order['amount_kop'], order['bonus_kop']), (store.PAID, 0, 180000))
+        self.assertEqual(store.balance(self.conn, 7), 320000)
+        self.assertTrue([s for s in self.fake.sent if s[0] == -1001 and 'Бонусами' in s[1]], 'the owner sees the bonus payment')
+
+
+    def test_old_claude_bonus_button_cannot_buy_the_retired_product(self):
+        store.run(self.conn, "INSERT INTO ledger(user_id, delta_kop, kind, order_id, ts) VALUES (7, 500000, 'bonus', 'x', ?)", (NOW,))
+        target = Target(data='bb:claude-pro:')
+        self.run_(self.shop.on_bonus_buy(target))
+        self.assertIn('недоступна', target.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat'])
+        self.assertEqual(store.user_orders(self.conn, 7), [])
+        self.assertEqual(store.balance(self.conn, 7), 500000)
+
 
     def test_the_support_link_of_the_program_opens_a_ticket_and_its_topic_at_once_once_per_ten_minutes(self):
         target = Target()
@@ -174,22 +289,33 @@ class BotScreens(unittest.TestCase):
         self.run_(self.shop.on_support(target))
         self.assertIn('Тех. поддержка', target.shown[-1][0])
         self.assertIn('прямо в этот чат', target.shown[-1][0])
-        self.assertEqual([b[1] for b in buttons(target)], ['cat'])
+        self.assertEqual([b[1] for b in buttons(target)], ['home'])
+        target = Target(data='sup:home')
+        self.run_(self.shop.on_support(target))
+        self.assertEqual([b[1] for b in buttons(target)], ['home'])
+        target = Target(data='orders:home')
+        self.run_(self.shop.on_orders(target))
+        self.assertEqual([b[1] for b in buttons(target)], ['home'])
 
     def test_a_section_with_two_tariffs_lists_them_with_prices(self):
         target = Target(data='sec:chatgpt')
         self.run_(self.shop.on_section(target))
         self.assertEqual([b[1] for b in buttons(target)], ['p:chatgpt-plus:', 'p:chatgpt-go:', 'cat'])
-        self.assertIn(texts.rub(200000), buttons(target)[0][0])
-        self.assertIn(texts.rub(55000), buttons(target)[1][0])
+        self.assertIn(texts.rub(180000), buttons(target)[0][0])
+        self.assertIn(texts.rub(60000), buttons(target)[1][0])
 
-    def test_a_section_with_one_tariff_opens_the_full_card_at_once(self):
-        target = Target(data='sec:claude')
-        self.run_(self.shop.on_section(target))
+    def test_claude_section_lists_kyc_before_opening_the_card(self):
+        section = Target(data='sec:claude')
+        self.run_(self.shop.on_section(section))
+        entries = buttons(section)
+        self.assertEqual([data for _, data in entries], ['p:claude-kyc:', 'cat'])
+        self.assertIn('KYC', entries[0][0])
+        target = Target(data=entries[0][1])
+        self.run_(self.shop.on_product(target))
         text = target.shown[-1][0]
-        for part in ('Claude Pro', 'Что входит', 'Что нужно от тебя', 'Срок: 1 месяц', 'Выдача: до 30 минут', 'Цена: ' + texts.rub(200000)):
+        for part in ('Запрос на верификацию Claude (KYC)', 'Как это работает', 'Важно', 'возврат оплаты', texts.rub(25000)):
             self.assertIn(part, text)
-        self.assertEqual([b[1] for b in buttons(target)], ['b:claude-pro:', 'cat'])
+        self.assertEqual([b[1] for b in buttons(target)], ['b:claude-kyc:', 'sec:claude'])
 
     def test_the_card_has_no_extra_buttons_and_back_leads_to_its_section(self):
         target = Target(data='p:chatgpt-go:')
@@ -198,9 +324,44 @@ class BotScreens(unittest.TestCase):
 
     def test_deep_link_opens_the_product_with_the_source(self):
         target = Target()
+        self.run_(self.shop.on_start(target, SimpleNamespace(args='buy_claude-kyc__site')))
+        self.assertIn('Запрос на верификацию Claude (KYC)', target.shown[-1][0])
+        self.assertIn('b:claude-kyc:site', [b[1] for b in buttons(target)])
+
+    def test_claude_card_hides_the_external_link_preview(self):
+        target = Target(data='p:claude-kyc:')
+        self.run_(self.shop.on_product(target))
+        self.assertTrue(target.shown[-1][1]['link_preview_options'].is_disabled)
+        self.assertIn('b:claude-kyc:', [b[1] for b in buttons(target)])
+
+    def test_long_claude_card_replaces_a_photo_with_text_and_buy_button(self):
+        store.run(self.conn, "UPDATE products SET notes=notes || ? WHERE sku='claude-kyc'", (' Уточнение.' * 100,))
+        target = MagicMock(spec=botmod.CallbackQuery)
+        target.data = 'p:claude-kyc:'
+        target.from_user = SimpleNamespace(id=7)
+        target.answer = AsyncMock()
+        target.message = SimpleNamespace(photo=[object()], delete=AsyncMock(), answer=AsyncMock())
+        self.run_(self.shop.on_product(target))
+        target.message.delete.assert_awaited_once()
+        args, kwargs = target.message.answer.await_args
+        self.assertIn('<b>Как это работает</b>', args[0])
+        self.assertTrue(kwargs['link_preview_options'].is_disabled)
+        self.assertIn('b:claude-kyc:', [b.callback_data for row in kwargs['reply_markup'].inline_keyboard for b in row])
+
+    def test_old_links_do_not_show_a_buy_button_for_a_hidden_product(self):
+        target = Target()
         self.run_(self.shop.on_start(target, SimpleNamespace(args='buy_claude-pro__site')))
-        self.assertIn('Что нужно от тебя', target.shown[-1][0])
-        self.assertIn('b:claude-pro:site', [b[1] for b in buttons(target)])
+        self.assertIn('недоступна', target.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat'])
+        target = Target(data='p:claude-pro:')
+        self.run_(self.shop.on_product(target))
+        self.assertIn('недоступн', target.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat'])
+        self.shop.providers = {'fake': FakeGateway()}
+        target = Target(data='b:claude-pro:')
+        self.run_(self.shop.on_buy(target))
+        self.assertIn('недоступн', target.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat'])
 
     def test_the_buttons_of_the_old_bottom_menu_are_not_forwarded_to_support(self):
         handlers = [h.callback.__name__ for h in self.shop.router.message.handlers]
@@ -213,9 +374,10 @@ class BotScreens(unittest.TestCase):
         self.assertEqual([b.style for row in markup.inline_keyboard for b in row], ['success', None])
 
     def test_the_price_is_exactly_what_the_owner_announced(self):
+        store.run(self.conn, "UPDATE products SET active=0 WHERE sku='proxy'")
         prices = {row['sku']: row['price_kop'] for row in store.active_products(self.conn)}
-        self.assertEqual(prices, {'chatgpt-plus': 200000, 'chatgpt-go': 55000, 'claude-pro': 200000, 'proxy': 90000,
-                                  'windows-11-pro': 15000})
+        self.assertEqual(prices, {'chatgpt-plus': 180000, 'chatgpt-go': 60000, 'claude-kyc': 25000,
+                                  'proxy-isp': 99000})
 
     def test_paying_by_transfer_shows_the_details_the_sum_and_the_comment(self):
         order, target = self.buy('proxy')
@@ -232,7 +394,7 @@ class BotScreens(unittest.TestCase):
         self.assertIn('Оплата сейчас недоступна', target.shown[-1][0])
 
     def test_i_paid_gives_the_team_a_card_and_the_owner_accepts_with_one_tap(self):
-        order, _ = self.buy('claude-pro')
+        order, _ = self.buy('chatgpt-go')
         paid = Target(data='paid:' + order['id'])
         self.run_(self.shop.on_paid(paid))
         self.assertEqual(store.order(self.conn, order['id'])['status'], store.REVIEW)
@@ -246,7 +408,7 @@ class BotScreens(unittest.TestCase):
         self.assertEqual(store.order(self.conn, order['id'])['status'], store.PAID)
         message = [s for s in self.fake.sent if s[0] == 7][-1]
         self.assertIn('Оплата получена', message[1])
-        self.assertEqual(sent_buttons(message), ['ans:' + order['id']])
+        self.assertEqual(sent_buttons(message), [])
 
     def test_a_transfer_that_did_not_arrive_reopens_the_order_and_tells_the_buyer(self):
         order, _ = self.buy('proxy')
@@ -284,10 +446,14 @@ class BotScreens(unittest.TestCase):
         shop = botmod.Shop(self.fake, self.conn, {'fake': FakeGateway()}, dict(CFG_SBP, token='t0ken'))
         target = Target()
         self.run_(shop.on_start(target, SimpleNamespace(args='buy_proxy__site')))
-        label, url = buttons(target)[0]
-        self.assertEqual(label, 'Купить за ' + texts.rub(90000))
+        self.assertEqual(buttons(target)[0], ('Купить', 'qty:proxy:site'))  # proxies are bought by quantity
+        pick = Target(data='qn:proxy:1:site')
+        self.run_(shop.on_qty_number(pick))
+        label, url = buttons(pick)[0]
+        self.assertEqual(label, 'Оплатить ' + texts.rub(90000))
         base = 'https://shop.polove.ru/pocket-shop/v1/pay/proxy/7/'
-        self.assertTrue(url.startswith(base) and url.endswith('?s=site'), url)
+        self.assertTrue(url.startswith(base), url)
+        self.assertEqual(parse_qs(urlsplit(url).query)['s'], ['site'])
         signature = url[len(base):].split('?')[0]
         self.assertEqual(signature, service.pay_sig(service.link_key('t0ken'), 'proxy', 7))
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM orders').fetchone()[0], 0, 'looking at a card makes no order')
@@ -304,7 +470,7 @@ class BotScreens(unittest.TestCase):
             target = Target(text=text)
             self.run_(self.shop.on_old_button(target))
             self.assertIsInstance(target.shown[-2][1]['reply_markup'], botmod.ReplyKeyboardRemove)
-            self.assertIn('sup', [b[1] for b in buttons(target)])
+            self.assertIn('info', [b[1] for b in buttons(target)])
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 0)
         self.assertIn('🛍 Каталог', botmod.OLD_BUTTONS)
 
@@ -320,14 +486,95 @@ class BotScreens(unittest.TestCase):
         self.assertTrue(url.startswith('https://shop.polove.ru/pocket-shop/v1/pay/test-rub/1/'), url)
         self.assertEqual(store.product(self.conn, 'test-rub')['price_kop'], 100)
 
-    def test_the_bottom_menu_has_no_orders(self):
+    def test_my_orders_lists_started_orders_only(self):
         self.assertNotIn('on_orders_command', [h.callback.__name__ for h in self.shop.router.message.handlers])
-        self.assertNotIn('on_orders', [h.callback.__name__ for h in self.shop.router.callback_query.handlers])
+        order = store.create_order(self.conn, 7, 'proxy', '', NOW)
+        target = Target(data='orders')
+        self.run_(self.shop.on_orders(target))
+        self.assertNotIn(order['id'], target.shown[-1][0], 'an unpaid order is not an order yet')
+        self.assertEqual([b[1] for b in buttons(target)], ['prof'])
 
-    def test_paid_order_asks_for_the_data_and_the_answer_reaches_the_owner_card(self):
-        order = store.create_order(self.conn, 7, 'claude-pro', '', NOW)
+    # ----- the shop editor -----
+    def admin(self, data='', text=None):
+        target = Target(user_id=1, data=data, text=text)
+        self.run_(self.shop.on_shop_button(target) if data else self.shop.on_private_message(target))
+        return target
+
+    def test_only_the_team_opens_the_shop_editor(self):
+        target = Target(data='sh:h')
+        self.run_(self.shop.on_shop_button(target))
+        self.assertEqual(target.shown[-1], ('Недоступно.', {'show_alert': True}))
+        target = self.admin('sh:h')
+        self.assertIn('sh:s:chatgpt', [b[1] for b in buttons(target)])
+
+    def test_a_price_typed_after_the_button_is_saved_and_can_be_undone(self):
+        target = self.admin('sh:e:chatgpt-go:price')
+        self.assertIn('600 ₽', target.shown[-1][0])
+        target = self.admin(text='650 ₽')
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['price_kop'], 65000)
+        self.assertIn('Сохранено', target.shown[-1][0])
+        undo = buttons(target)[0][1]
+        self.assertTrue(undo.startswith('sh:u:'), undo)
+        self.admin(undo)
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['price_kop'], 60000)
+        self.assertNotIn(1, self.shop.context)
+        self.assertEqual(self.fake.copied, [], 'the typed value is not forwarded anywhere')
+
+    def test_a_price_with_zero_kopecks_is_rubles_and_real_kopecks_are_refused(self):
+        self.admin('sh:e:chatgpt-go:price')
+        self.admin(text='1 900.00 ₽')
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['price_kop'], 190000)
+        self.admin('sh:e:chatgpt-go:price')
+        target = self.admin(text='19.99')
+        self.assertIn('Пришли ещё раз', target.shown[-1][0])
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['price_kop'], 190000)
+
+    def test_moving_a_product_uses_short_buttons_and_a_stale_button_only_explains(self):
+        target = self.admin('sh:mv:proxy')
+        moves = [b[1] for b in buttons(target)][:-1]
+        self.assertTrue(all(len(data.encode()) <= 64 for data in moves))
+        self.admin(moves[1])
+        self.assertEqual(store.product(self.conn, 'proxy')['section'], 'chatgpt')
+        stale = self.admin('sh:m:proxy:99')
+        self.assertEqual(stale.shown[-1][1], {'show_alert': True})
+        stale = self.admin('sh:u:abc')
+        self.assertEqual(stale.shown[-1][1], {'show_alert': True})
+
+    def test_a_wrong_value_is_asked_again_and_a_new_product_starts_from_a_title_and_a_price(self):
+        self.admin('sh:np:chatgpt')
+        target = self.admin(text='просто текст')
+        self.assertIn('Пришли ещё раз', target.shown[-1][0])
+        target = self.admin(text='ChatGPT Pro — 20000 ₽')
+        row = store.product(self.conn, 'chatgpt-pro')
+        self.assertEqual((row['title'], row['price_kop'], row['section'], row['active']), ('ChatGPT Pro', 2000000, 'chatgpt', 1))
+        self.assertIn('Товар добавлен', target.shown[-1][0])
+
+    def test_changes_asked_in_words_wait_for_the_button_and_can_be_rolled_back(self):
+        self.run_(self.shop.propose_catalog(1, [{'op': 'price', 'sku': 'chatgpt-plus', 'rub': 1900}, {'op': 'hide', 'sku': 'chatgpt-go'},
+                                                {'op': 'hide', 'sku': 'nope'}], 'owner-chat'))
+        chat, text, kw = self.fake.sent[-1]
+        self.assertEqual(chat, 1)
+        self.assertIn('1800 ₽ → 1900 ₽', text)
+        self.assertIn('Не понял: товара nope нет', text)
+        self.assertEqual(store.product(self.conn, 'chatgpt-plus')['price_kop'], 180000, 'nothing changes before the button')
+        apply, cancel = sent_buttons(self.fake.sent[-1])
+        stranger = Target(user_id=2, data=apply)
+        self.run_(self.shop.on_shop_button(stranger))
+        self.assertIn('уже обработано', stranger.shown[-1][0])
+        target = self.admin(apply)
+        self.assertEqual((store.product(self.conn, 'chatgpt-plus')['price_kop'], store.product(self.conn, 'chatgpt-go')['active']), (190000, 0))
+        self.assertIn('1800 ₽ → 1900 ₽', target.shown[-1][0])
+        again = self.admin(apply)
+        self.assertIn('уже обработано', again.shown[-1][0])
+        self.admin(buttons(target)[0][1])
+        self.assertEqual((store.product(self.conn, 'chatgpt-plus')['price_kop'], store.product(self.conn, 'chatgpt-go')['active']), (180000, 1))
+        self.admin(cancel)
+        self.assertEqual(store.product(self.conn, 'chatgpt-plus')['price_kop'], 180000)
+
+    def test_paid_claude_kyc_order_opens_a_request_for_the_team(self):
+        order = store.create_order(self.conn, 7, 'claude-kyc', '', NOW)
         pid = store.new_payment(self.conn, order['id'], 'antilopay', NOW)
-        outcome = store.apply_result(self.conn, pid, 'success', 200000, 'RUB', NOW + 1)
+        outcome = store.apply_result(self.conn, pid, 'success', 25000, 'RUB', NOW + 1)
         self.run_(self.shop.announce(outcome))
         buyer_message = [s for s in self.fake.sent if s[0] == 7][-1]
         self.assertIn('Нажми кнопку ниже', buyer_message[1])
@@ -335,36 +582,38 @@ class BotScreens(unittest.TestCase):
         store.set_card(self.conn, order['id'], 55)
         prompt = Target(data='ans:' + order['id'])
         self.run_(self.shop.on_answer(prompt))
-        self.assertIn('почту', prompt.shown[-1][0])
-        reply = Target(text='me@example.com')
+        self.assertIn('Опиши словами', prompt.shown[-1][0])
+        self.assertIn('Не присылай данные для входа', prompt.shown[-1][0])
+        reply = Target(text='Claude не показывает форму')
         self.run_(self.shop.on_private_message(reply))
-        self.assertEqual(store.order(self.conn, order['id'])['answer'], 'me@example.com')
-        self.assertIn('me@example.com', self.fake.sent[-2][1])
+        self.assertEqual(store.order(self.conn, order['id'])['answer'], reply.text)
+        self.assertIn(reply.text, self.fake.sent[-2][1])
         edit = self.fake.sent[-1]
         self.assertEqual(edit[0], 'edit')
-        self.assertIn('Данные от покупателя: <code>me@example.com</code>', edit[1])
+        self.assertIn('Данные от покупателя: <code>%s</code>' % reply.text, edit[1])
         self.assertIn('Записали', reply.shown[-1][0])
 
+
     def test_another_buyer_cannot_send_data_for_my_order(self):
-        order = store.create_order(self.conn, 7, 'claude-pro', '', NOW)
+        order = store.create_order(self.conn, 7, 'claude-kyc', '', NOW)
         pid = store.new_payment(self.conn, order['id'], 'antilopay', NOW)
-        store.apply_result(self.conn, pid, 'success', 200000, 'RUB', NOW + 1)
+        store.apply_result(self.conn, pid, 'success', 25000, 'RUB', NOW + 1)
         store.upsert_user(self.conn, 8, 'other', 'Other', NOW)
         stranger = Target(user_id=8, data='ans:' + order['id'])
         self.run_(self.shop.on_answer(stranger))
         self.assertEqual(self.shop.context, {})
 
     def test_renewal_reminder_offers_one_tap_renewal_and_is_sent_once(self):
-        order = store.create_order(self.conn, 7, 'claude-pro', '', NOW)
+        order = store.create_order(self.conn, 7, 'chatgpt-go', '', NOW)
         pid = store.new_payment(self.conn, order['id'], 'antilopay', NOW)
-        store.apply_result(self.conn, pid, 'success', 200000, 'RUB', NOW)
+        store.apply_result(self.conn, pid, 'success', 60000, 'RUB', NOW)
         store.deliver(self.conn, order['id'], NOW)
         due = store.due_renewals(self.conn, NOW + 28 * 86400)
         self.run_(self.shop.remind(due[0]))
         message = self.fake.sent[-1]
         self.assertEqual(message[0], 7)
         self.assertIn('Скоро заканчивается', message[1])
-        self.assertEqual(sent_buttons(message), ['b:claude-pro:renew'])
+        self.assertEqual(sent_buttons(message), ['rco:1:chatgpt-go:'])
         self.assertEqual(store.due_renewals(self.conn, NOW + 28 * 86400), [])
 
     def test_a_question_from_the_site_link_starts_a_ticket_with_that_subject(self):
@@ -398,6 +647,7 @@ class Reliability(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.conn = db.connect(str(Path(self.dir.name) / 'shop.sqlite'))
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.fake = FlakyBot()
         self.shop = botmod.Shop(self.fake, self.conn, {}, CFG_SBP)
@@ -610,6 +860,7 @@ class PayLink(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.conn = db.connect(str(Path(self.dir.name) / 'shop.sqlite'))
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.key = service.link_key('t0ken')
 
@@ -626,7 +877,8 @@ class PayLink(unittest.TestCase):
 
         async def go():
             providers = {'fake': gateway} if gateway else {}
-            client = TestClient(TestServer(web.make_app(self.conn, providers, announce, self.key, {'success': 'https://t.me/x', 'fail': 'https://t.me/x'})))
+            client = TestClient(TestServer(web.make_app(self.conn, providers, announce, self.key, {'success': 'https://t.me/x', 'fail': 'https://t.me/x'},
+                                                        member_check=AsyncMock(return_value=True))))
             await client.start_server()
             try:
                 response = await client.get(path, allow_redirects=False)
@@ -635,21 +887,42 @@ class PayLink(unittest.TestCase):
                 await client.close()
         return asyncio.run(go())
 
-    def link(self, sku='proxy', uid=7, sig=None):
+    def link(self, sku='proxy', uid=7, sig=None, source=''):
+        item = store.product(self.conn, sku)
+        if sig is None and item and item['active']:
+            uri = urlsplit(checkout_terms.telegram_link(self.conn, self.key, item, uid, source, 1, int(time.time())))
+            return uri.path + '?' + uri.query
         return '/pocket-shop/v1/pay/%s/%d/%s' % (sku, uid, sig or service.pay_sig(self.key, sku, uid))
 
     def test_a_valid_link_makes_the_order_and_the_payment_and_redirects(self):
-        status, location, _ = self.get(self.link() + '?s=site', FakeGateway())
+        status, location, _ = self.get(self.link(source='site'), FakeGateway())
         self.assertEqual((status, location), (302, 'https://pay.example/form'))
         order = store.user_orders(self.conn, 7)[0]
         self.assertEqual((order['sku'], order['source'], order['amount_kop'], order['status']), ('proxy', 'site', 90000, store.PENDING))
         self.assertEqual(self.conn.execute('SELECT provider, url FROM payments').fetchone()[:], ('fake', 'https://pay.example/form'))
 
-    def test_pressing_twice_uses_one_order_and_two_payment_attempts(self):
+    def test_old_claude_link_is_refused_but_new_link_uses_current_price(self):
+        old_sig = hmac.new(self.key, b'claude-pro:7', hashlib.sha256).hexdigest()[:24]
+        status, location, text = self.get(self.link(sku='claude-pro', sig=old_sig), FakeGateway())
+        self.assertEqual((status, location), (403, None))
+        self.assertIn('бот', text)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM orders').fetchone()[0], 0)
+        status, location, _ = self.get(self.link(sku='claude-kyc'), FakeGateway())
+        self.assertEqual((status, location), (302, 'https://pay.example/form'))
+        order = store.user_orders(self.conn, 7)[0]
+        self.assertEqual((order['sku'], order['amount_kop']), ('claude-kyc', 25000))
+
+    def test_a_signed_link_to_the_disabled_product_creates_no_order_or_payment(self):
+        status, location, _ = self.get(self.link(sku='claude-pro'), FakeGateway())
+        self.assertEqual((status, location), (503, None))
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM orders').fetchone()[0], 0)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM payments').fetchone()[0], 0)
+
+    def test_pressing_twice_reuses_one_order_and_payment_attempt(self):
         self.get(self.link(), FakeGateway())
         self.get(self.link(), FakeGateway())
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM orders').fetchone()[0], 1)
-        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM payments').fetchone()[0], 2)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM payments').fetchone()[0], 1)
 
     def test_a_forged_link_or_another_buyers_id_is_refused_and_nothing_is_created(self):
         for path in (self.link(sig='0' * 24), self.link(uid=8, sig=service.pay_sig(self.key, 'proxy', 7)), self.link(sku='claude-pro', sig=service.pay_sig(self.key, 'proxy', 7))):
@@ -673,11 +946,12 @@ class PayLink(unittest.TestCase):
 
 @unittest.skipUnless(HAVE, 'aiogram is not installed')
 class NotificationEndpoint(unittest.TestCase):
-    """The loopback address that MONETA.RU calls: it must answer the word SUCCESS to a good notice, for GET and for POST."""
+    """Only a matched new PayAnyWay payment authorizes the XML receipt response."""
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.conn = db.connect(str(Path(self.dir.name) / 'shop.sqlite'))
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.provider = prov.PayAnyWay('42152249', 'code')
         self.order = store.create_order(self.conn, 7, 'proxy', '', NOW)
@@ -688,12 +962,13 @@ class NotificationEndpoint(unittest.TestCase):
         self.conn.close()
         self.dir.cleanup()
 
-    def query(self, amount='900.00', code='code'):
+    def query(self, amount='900.00', code='code', operation='77', test='0', pid=None):
         import hashlib
         import urllib.parse
-        parts = ('42152249', self.pid, '77', amount, 'RUB', '', '0')
-        return urllib.parse.urlencode({'MNT_ID': '42152249', 'MNT_TRANSACTION_ID': self.pid, 'MNT_OPERATION_ID': '77', 'MNT_AMOUNT': amount,
-                                       'MNT_CURRENCY_CODE': 'RUB', 'MNT_TEST_MODE': '0',
+        pid = self.pid if pid is None else pid
+        parts = ('42152249', pid, operation, amount, 'RUB', '', test)
+        return urllib.parse.urlencode({'MNT_ID': '42152249', 'MNT_TRANSACTION_ID': pid, 'MNT_OPERATION_ID': operation,
+                                       'MNT_AMOUNT': amount, 'MNT_CURRENCY_CODE': 'RUB', 'MNT_TEST_MODE': test,
                                        'MNT_SIGNATURE': hashlib.md5((''.join(parts) + code).encode()).hexdigest()})
 
     def call(self, method, query):
@@ -715,15 +990,99 @@ class NotificationEndpoint(unittest.TestCase):
                 await client.close()
         return asyncio.run(go())
 
-    def test_a_good_notice_by_get_gets_success_and_pays(self):
-        self.assertEqual(self.call('GET', self.query()), (200, 'SUCCESS'))
+    def receipt_items(self, response, pid=None, customer=None):
+        pid = self.pid if pid is None else pid
+        status, body = response
+        self.assertEqual(200, status)
+        self.assertTrue(body.startswith('<?xml'), body)
+        root = ElementTree.fromstring(body)
+        self.assertEqual('MNT_RESPONSE', root.tag)
+        self.assertEqual('200', root.findtext('MNT_RESULT_CODE'))
+        self.assertEqual(pid, root.findtext('MNT_TRANSACTION_ID'))
+        self.assertEqual(hashlib.md5(('20042152249' + pid + 'code').encode()).hexdigest(),
+                         root.findtext('MNT_SIGNATURE'))
+        attributes = {entry.findtext('KEY'): entry.findtext('VALUE')
+                      for entry in root.findall('./MNT_ATTRIBUTES/ATTRIBUTE')}
+        self.assertEqual({'INVENTORY', 'CUSTOMER'} if customer else {'INVENTORY'}, set(attributes))
+        self.assertEqual(customer, attributes.get('CUSTOMER'))
+        return json.loads(attributes['INVENTORY'])
+
+    def test_a_good_notice_by_get_returns_the_receipt_and_pays(self):
+        items = self.receipt_items(self.call('GET', self.query()))
+        self.assertEqual([(900, 1)], [(item['price'], item['quantity']) for item in items])
         self.assertEqual(store.order(self.conn, self.order['id'])['status'], store.PAID)
+        self.assertEqual(store.find_payment(self.conn, 'payanyway', pid=self.pid)['ext_id'], '77')
         self.assertEqual(self.announced, ['paid'])
 
-    def test_a_good_notice_by_post_gets_success_and_a_repeat_is_not_announced_twice(self):
-        self.assertEqual(self.call('POST', self.query()), (200, 'SUCCESS'))
-        self.assertEqual(self.call('POST', self.query()), (200, 'SUCCESS'))
+    def test_customer_uses_the_order_email_and_does_not_change_on_retry(self):
+        store.fail_payment(self.conn, self.pid, 'fixture', NOW)
+        self.assertTrue(store.set_receipt_email(self.conn, 7, 'order@example.com', order_id=self.order['id']))
+        self.pid = store.new_payment(self.conn, self.order['id'], 'payanyway', NOW)
+        self.assertFalse(store.set_receipt_email(self.conn, 7, 'other@example.com', order_id=self.order['id']))
+        self.assertTrue(store.set_receipt_email(self.conn, 7, 'profile@example.com'))
+        body = self.query()
+        response = self.call('POST', body)
+        self.receipt_items(response, customer='order@example.com')
+        self.assertFalse(store.set_receipt_email(self.conn, 7, 'other@example.com', order_id=self.order['id']))
+        self.assertTrue(store.set_receipt_email(self.conn, 7, None))
+        self.assertEqual(response, self.call('POST', body))
+
+    def test_missing_order_email_does_not_fall_back_to_new_profile_email(self):
+        self.assertTrue(store.set_receipt_email(self.conn, 7, 'later@example.com'))
+        self.receipt_items(self.call('POST', self.query()))
+
+    def test_a_post_retry_returns_the_same_xml_without_announcing_twice(self):
+        response = self.call('POST', self.query())
+        self.receipt_items(response)
+        self.assertEqual(response, self.call('POST', self.query()))
+        self.assertEqual((200, 'SUCCESS'), self.call('POST', self.query(operation='78')))
+        self.assertEqual((200, 'SUCCESS'), self.call('POST', self.query(amount='900.01')))
         self.assertEqual(self.announced, ['paid'])
+
+    def test_the_inventory_keeps_quantity_and_exact_total_after_rounding(self):
+        store.run(self.conn, 'UPDATE orders SET qty=3, amount_kop=90001, title=? WHERE id=?',
+                  ('Proxy & "Test" <3>', self.order['id']))
+        items = self.receipt_items(self.call('POST', self.query(amount='900.01')))
+        self.assertEqual(3, sum(item['quantity'] for item in items))
+        self.assertEqual(90001, sum(Decimal(str(item['price'])) * 100 * item['quantity'] for item in items))
+        self.assertEqual({'Proxy Test 3'}, {item['name'] for item in items})
+
+    def test_legacy_payment_replay_is_not_reissued(self):
+        first = store.apply_result(self.conn, self.pid, 'success', 90000, 'RUB', NOW)
+        self.assertEqual('paid', first.kind)
+        self.assertEqual((200, 'SUCCESS'), self.call('POST', self.query()))
+        self.assertIsNone(store.find_payment(self.conn, 'payanyway', pid=self.pid)['ext_id'])
+
+    def test_an_operation_cannot_pay_two_orders(self):
+        self.receipt_items(self.call('POST', self.query()))
+        store.upsert_user(self.conn, 8, 'second', 'Second', NOW)
+        second = store.create_order(self.conn, 8, 'proxy', '', NOW)
+        second_pid = store.new_payment(self.conn, second['id'], 'payanyway', NOW)
+        self.assertEqual((200, 'SUCCESS'), self.call('POST', self.query(pid=second_pid)))
+        self.assertEqual(store.PENDING, store.order(self.conn, second['id'])['status'])
+
+    def test_test_mode_is_acknowledged_without_a_receipt(self):
+        self.assertEqual((200, 'SUCCESS'), self.call('POST', self.query(test='1')))
+        self.assertEqual(store.PENDING, store.order(self.conn, self.order['id'])['status'])
+
+    def test_received_mismatched_payment_gets_its_actual_total_without_fulfilling(self):
+        notice = self.query(amount='1.00')
+        response = self.call('POST', notice)
+        items = self.receipt_items(response)
+        self.assertEqual([(1, 1)], [(item['price'], item['quantity']) for item in items])
+        self.assertEqual(store.REVIEW, store.order(self.conn, self.order['id'])['status'])
+        self.assertEqual(response, self.call('POST', notice))
+        self.assertEqual(self.announced, ['review'])
+
+    def test_second_captured_attempt_is_fiscalized_without_delivering_twice(self):
+        second_pid = store.new_payment(self.conn, self.order['id'], 'payanyway', NOW)
+        self.receipt_items(self.call('POST', self.query()))
+        notice = self.query(pid=second_pid, operation='78')
+        response = self.call('POST', notice)
+        self.receipt_items(response, second_pid)
+        self.assertEqual(response, self.call('POST', notice))
+        self.assertFalse(store.find_payment(self.conn, 'payanyway', pid=second_pid)['applied'])
+        self.assertEqual(self.announced, ['paid', 'duplicate'])
 
     def test_a_forged_notice_is_refused(self):
         status, _ = self.call('GET', self.query(code='guess'))
@@ -737,11 +1096,12 @@ class PremiumEmoji(unittest.TestCase):
         emoji.enabled = True
 
     def test_dress_wraps_the_chosen_emoji_and_keeps_the_character_as_fallback(self):
-        text = emoji.dress('✅ Готово ⚡️ <b>да</b> 👋')
-        self.assertEqual(text.count('<tg-emoji emoji-id="'), 2)
+        text = emoji.dress('✅ Готово ⚡️ <b>да</b> 🎁 🪟')
+        self.assertEqual(text.count('<tg-emoji emoji-id="'), 3)
+        self.assertIn('<tg-emoji emoji-id="6032937473162614352">🎁</tg-emoji>', text)
         self.assertIn('>✅</tg-emoji>', text)
         self.assertIn('>⚡️</tg-emoji>', text)
-        self.assertTrue(text.endswith('👋'))
+        self.assertTrue(text.endswith('🪟'))
         self.assertEqual(emoji.dress(text), text, 'a text that is already dressed stays as it is')
 
     def test_a_button_gets_colour_and_icon_and_a_plain_one_gets_neither(self):
@@ -751,6 +1111,17 @@ class PremiumEmoji(unittest.TestCase):
         self.assertEqual((second.style, second.icon_custom_emoji_id), (None, None))
         emoji.enabled = False
         self.assertEqual(ui.kb([('Купить', 'x', None, '🛍')]).inline_keyboard[0][0].text, '🛍 Купить')
+
+    def test_android_pack_supplies_catalog_and_checkout_icons_without_matching_stickers(self):
+        stickers = [SimpleNamespace(emoji='📦', custom_emoji_id='123'),
+                    SimpleNamespace(emoji='💰', custom_emoji_id='456'),
+                    SimpleNamespace(emoji='🎁', custom_emoji_id='789')]
+        bot = SimpleNamespace(get_sticker_set=AsyncMock(return_value=SimpleNamespace(stickers=stickers)))
+        with patch.dict(emoji.UI_ICONS):
+            asyncio.run(emoji.load_android_icons(bot))
+            self.assertEqual(emoji.icon_id('🛍'), '123')
+            self.assertEqual(emoji.icon_id('🛒'), '456')
+            self.assertIn('<tg-emoji emoji-id="789">🎁</tg-emoji>', emoji.dress('🎁 Скидка'))
 
     def test_without_buttons_there_is_no_keyboard(self):
         self.assertIsNone(ui.kb())
@@ -795,6 +1166,7 @@ class SupportDesk(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.conn = db.connect(str(Path(self.dir.name) / 'shop.sqlite'))
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
+        store.run(self.conn, "UPDATE products SET active=1 WHERE sku='proxy'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.fake = FakeBot()
         self.shop = botmod.Shop(self.fake, self.conn, {}, CFG_SBP)
@@ -822,7 +1194,7 @@ class SupportDesk(unittest.TestCase):
         self.assertIn(('create', '🔴 №1 @buyer'), self.fake.calls)
         card = [s for s in self.fake.sent if '🎫' in s[1]][0]
         self.assertEqual(card[2]['message_thread_id'], 77)
-        self.assertEqual([b.callback_data for row in card[2]['reply_markup'].inline_keyboard for b in row], ['tk:close:1'])
+        self.assertEqual([b.callback_data for row in card[2]['reply_markup'].inline_keyboard for b in row], ['tk:close:1', 'tk:human:1'])
         self.assertEqual(self.fake.copied[-1][3]['message_thread_id'], 77)
         self.assertIn('Обращение №1 принято', message.shown[-1][0])
 
@@ -949,7 +1321,7 @@ class SupportDesk(unittest.TestCase):
         outcome = store.apply_result(self.conn, pid, 'success', 90000, 'RUB', NOW + 1)
         self.run_(self.shop.announce(outcome))
         self.buyer_writes('когда выдадите?')
-        self.assertEqual([c for c in self.fake.calls if c[0] == 'create'], [('create', '🔴 №1 @buyer · 💰 Proxy для Pocket Windows')])
+        self.assertEqual([c for c in self.fake.calls if c[0] == 'create'], [('create', '🔴 №1 @buyer, 💰 Proxy Обычный для Pocket')])
         card = [s for s in self.fake.sent if s[1].startswith('<b>Заказ %s' % order['id']) and s[0] == -1001][0]
         self.assertEqual(card[2]['message_thread_id'], 77)
         self.assertEqual(sent_buttons(card), ['a:take:' + order['id'], 'a:done:' + order['id'], 'a:ref:' + order['id']])

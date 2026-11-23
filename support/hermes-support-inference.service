@@ -1,0 +1,31 @@
+# managed: wcp-8pz
+[Unit]
+Description=Tool-free inference broker for Pocket Windows support
+After=network-online.target
+
+[Service]
+Type=simple
+User=hermes
+Group=hermes
+WorkingDirectory=/opt/hermes-support
+Environment=HOME=/home/hermes HERMES_HOME=/home/hermes/.hermes PYTHONPATH=/home/hermes/.hermes/hermes-agent PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/hermes/.hermes/hermes-agent/venv/bin/python -B /opt/hermes-support/inference_broker.py
+LoadCredential=support-inference-key:/etc/hermes-support/support-inference-key
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/hermes/.hermes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=256M
+TasksMax=40
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -25,11 +25,18 @@ class SeedAndTextTests(unittest.TestCase):
         self.conn.close()
         self.dir.cleanup()
 
+    def test_the_admin_can_preview_the_retired_claude_pro(self):
+        row = store.product(self.conn, 'claude-pro')
+        text = texts.admin_product(row, 'Claude')
+        self.assertIn('скрыт', text)
+        self.assertIn('По старому заказу', text)
+        self.assertNotIn('SessionKey', text)
+
+
     def test_every_product_has_a_full_description(self):
         for item in seed.PRODUCTS:
-            for key in ('title', 'tagline', 'details', 'delivery', 'category', 'emoji'):
+            for key in ('title', 'tagline', 'delivery', 'emoji', 'steps', 'notes'):
                 self.assertTrue(item[key], (item['sku'], key))
-            self.assertTrue(item['includes'] and item['needs'], item['sku'])
             self.assertLessEqual(len(item['tagline']), 120, 'the Launcher cuts the description at 120 characters')
 
     def test_callback_data_fits_the_telegram_limit(self):
@@ -41,13 +48,43 @@ class SeedAndTextTests(unittest.TestCase):
         self.assertLessEqual(len(('paid:' + 'a' * 8).encode()), 64)
 
     def test_the_card_tells_everything_in_one_message(self):
-        row = store.product(self.conn, 'claude-pro')
+        row = store.product(self.conn, 'claude-kyc')
         text = texts.product(row)
-        for part in ('Claude Pro', 'Что входит', 'Что нужно от тебя', 'Срок: 1 месяц', 'Выдача: до 30 минут', 'Цена: ' + texts.rub(200000),
-                     esc_text(row['details'])):
+        for part in ('Запрос на верификацию Claude (KYC)', 'Как это работает', '1. После оплаты', 'Важно',
+                     'пройди её самостоятельно', 'возврат оплаты', 'Выдача вручную в чате',
+                     texts.rub(25000), esc_text(row['description'])):
             self.assertIn(part, text)
-        self.assertIn('<blockquote expandable>', text, 'the long explanation folds itself, no button needed')
-        self.assertLess(len(text), 2000)
+        self.assertLess(len(texts.product(row, bonus=100, promo='X' * 64, discount=100)), 4096)
+
+
+    def test_edited_claude_notes_are_never_hidden(self):
+        row = dict(store.product(self.conn, 'claude-kyc'))
+        row['notes'] = 'Первое условие\nВторое условие'
+        text = texts.product(row)
+        self.assertIn('Первое условие', text)
+        self.assertIn('Второе условие', text)
+
+    def test_reordered_claude_notes_do_not_get_wrong_headings(self):
+        row = dict(store.product(self.conn, 'claude-kyc'))
+        row['notes'] = '\n'.join(reversed(row['notes'].splitlines()))
+        text = texts.product(row)
+        self.assertNotIn('<b>Требования к аккаунту</b>', text)
+        for line in row['notes'].splitlines():
+            self.assertIn(esc_text(line), text)
+
+    def test_no_long_dash_or_middle_dot_in_what_the_buyer_reads(self):
+        stats = {'invited': 1, 'bought': 1, 'earned': 100, 'percent': 3, 'left': 6}
+        info = {'count': 1, 'sum': 100, 'balance': 100}
+        samples = [texts.home('A'), texts.catalog_text(), texts.profile_text('A', 1, info), texts.referral_text(stats, 'l'),
+                   texts.help_short(), texts.bonus_earned(100), texts.my_orders([])]
+        samples += [texts.product(store.product(self.conn, item['sku']), 100) for item in seed.PRODUCTS]
+        for section in seed.SECTIONS:
+            samples += [str(value) for value in section.values()]
+        for item in seed.PRODUCTS:
+            samples += [str(value) for value in item.values()]
+        for text in samples:
+            self.assertNotIn('—', text)
+            self.assertNotIn('·', text)
 
     def test_user_text_is_escaped(self):
         store.save_product(self.conn, 'evil', '<b>x</b> & co', 100, NOW, emoji='!')
@@ -60,7 +97,7 @@ class SeedAndTextTests(unittest.TestCase):
     def test_the_transfer_screen_has_everything_to_copy(self):
         row = {'id': 'abc12345', 'title': 'Claude Pro', 'amount_kop': 200000}
         text = texts.pay_sbp(row, '+79193514358', 'Т-Банк', texts.docs_line(seed.DOCS))
-        for part in ('<code>+7 919 351-43-58</code>', '<b>Т-Банк</b>', '<code>2000</code> ₽', '<code>Заказ abc12345</code>', 'Я оплатил', 'offer.html'):
+        for part in ('<code>+7 919 351-43-58</code>', '<b>Т-Банк</b>', '<code>2000</code> ₽', '<code>Заказ abc12345</code>', 'Я оплатил', '/offer'):
             self.assertIn(part, text)
         self.assertEqual(texts.plain_rub(55000), '550')
         self.assertEqual(texts.plain_rub(55050), '550.50')
@@ -68,20 +105,64 @@ class SeedAndTextTests(unittest.TestCase):
     def test_the_support_screen_has_no_close_button_text(self):
         self.assertNotIn('Вопрос решён', texts.support({'id': 1}))
 
-    def test_reseed_updates_texts_but_keeps_owner_price_and_visibility(self):
-        store.run(self.conn, 'UPDATE products SET price_kop=?, active=0 WHERE sku=?', (123000, 'claude-pro'))
-        store.run(self.conn, "UPDATE products SET details='old' WHERE sku='claude-pro'")
+    def test_a_restart_keeps_what_the_owner_changed_in_the_bot(self):
+        store.apply_action(self.conn, {'op': 'price', 'sku': 'chatgpt-go', 'rub': 650}, NOW, 1)
+        store.apply_action(self.conn, {'op': 'set', 'sku': 'chatgpt-go', 'field': 'tagline', 'value': 'Своё описание'}, NOW, 1)
+        store.apply_action(self.conn, {'op': 'delete', 'sku': 'proxy'}, NOW, 1)
         store.seed_products(self.conn, seed.PRODUCTS, NOW + 1)
-        row = store.product(self.conn, 'claude-pro')
-        self.assertEqual((row['price_kop'], row['active']), (123000, 0))
-        self.assertEqual(row['details'], [p for p in seed.PRODUCTS if p['sku'] == 'claude-pro'][0]['details'])
+        store.seed_catalog(self.conn, seed.SECTIONS, seed.PRODUCTS, NOW + 2, seed.TEXTS_VERSION + 1)
+        row = store.product(self.conn, 'chatgpt-go')
+        self.assertEqual(row['price_kop'], 60000, 'a new texts version sets the prices of the repository once')
+        store.apply_action(self.conn, {'op': 'set', 'sku': 'chatgpt-go', 'field': 'tagline', 'value': 'Своё описание'}, NOW, 1)
+        store.seed_products(self.conn, seed.PRODUCTS, NOW + 3)
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['description'], 'Своё описание')
+        self.assertIsNone(store.product(self.conn, 'proxy'), 'a product the owner deleted does not come back')
+
+    def test_catalog_changes_are_checked_and_can_be_undone(self):
+        good, bad = store.check_actions(self.conn, [
+            {'op': 'price', 'sku': 'chatgpt-plus', 'rub': 1900}, {'op': 'price', 'sku': 'nope', 'rub': 5},
+            {'op': 'price', 'sku': 'proxy', 'rub': '100'}, {'op': 'set', 'sku': 'proxy', 'field': 'price_kop', 'value': '1'},
+            {'op': 'add', 'title': 'Подписка Макс', 'rub': 9000, 'section': 'chatgpt'}, 'drop table'])
+        self.assertEqual([a['op'] for a in good], ['price', 'add'])
+        self.assertEqual(good[1]['sku'], 'podpiska-maks')
+        self.assertEqual(len(bad), 4)
+        self.assertIn('1800 ₽ → 1900 ₽', store.describe(self.conn, good[0]))
+        price = store.apply_action(self.conn, good[0], NOW, 1)
+        added = store.apply_action(self.conn, good[1], NOW, 1)
+        gone = store.apply_action(self.conn, {'op': 'delete', 'sku': 'proxy'}, NOW, 1)
+        self.assertEqual(store.product(self.conn, 'chatgpt-plus')['price_kop'], 190000)
+        self.assertEqual(store.product(self.conn, 'podpiska-maks')['section'], 'chatgpt')
+        self.assertIsNone(store.product(self.conn, 'proxy'))
+        for event in (gone, added, price):
+            store.undo_action(self.conn, event, NOW)
+        self.assertEqual(store.product(self.conn, 'chatgpt-plus')['price_kop'], 180000)
+        self.assertIsNone(store.product(self.conn, 'podpiska-maks'))
+        self.assertEqual(store.product(self.conn, 'proxy')['price_kop'], 90000)
+
+    def test_an_old_or_repeated_undo_does_not_roll_back_later_changes(self):
+        first = store.apply_action(self.conn, {'op': 'price', 'sku': 'chatgpt-go', 'rub': 650}, NOW, 1)
+        second = store.apply_action(self.conn, {'op': 'set', 'sku': 'chatgpt-go', 'field': 'tagline', 'value': 'Новое'}, NOW, 1)
+        with self.assertRaisesRegex(ValueError, 'меняли позже'):
+            store.undo_action(self.conn, first, NOW)
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['description'], 'Новое')
+        store.undo_action(self.conn, second, NOW)
+        with self.assertRaisesRegex(ValueError, 'уже отменено'):
+            store.undo_action(self.conn, second, NOW)
+        store.undo_action(self.conn, first, NOW)
+        self.assertEqual(store.product(self.conn, 'chatgpt-go')['price_kop'], 60000)
 
     def test_catalog_json_keeps_the_launcher_contract_and_adds_details(self):
         item = store.catalog(self.conn, NOW)['products'][0]
         for key in ('id', 'title', 'description', 'price_rub', 'delivery', 'icon'):
             self.assertIn(key, item)
         self.assertIsInstance(item['includes'], list)
-        self.assertEqual((item['id'], item['price_rub']), ('chatgpt-plus', 2000))
+        self.assertEqual((item['id'], item['price_rub'], item['section']), ('proxy-isp', 990, 'proxy'))
+        self.assertTrue(item['steps'] and item['notes'])
+        self.assertEqual(item['image_url'], '')
+        store.run(self.conn, "UPDATE products SET active=0 WHERE sku='windows-11-pro'")
+        data = store.catalog(self.conn, NOW, 'https://x/v1')
+        self.assertEqual(data['products'][0]['image_url'], 'https://x/v1/emoji/%s.png' % seed.LOGO['proxy'])
+        self.assertEqual([s['key'] for s in data['sections']], ['proxy', 'chatgpt', 'claude'], 'a section without visible products is left out')
 
     def test_dates_are_moscow_time(self):
         self.assertEqual(texts.date(1_700_000_000), '15.11.2023')  # 22:13 UTC on the 14th is already the 15th in Moscow
@@ -114,12 +195,18 @@ class MigrationTests(unittest.TestCase):
     def test_version_5_puts_claude_pro_at_exactly_2000_and_leaves_other_prices_alone(self):
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / 'v4.sqlite')
-            conn = db.connect(path)
-            store.save_product(conn, 'claude-pro', 'Claude Pro', 210000, NOW)
-            store.save_product(conn, 'proxy', 'Proxy', 90000, NOW)
+            conn = sqlite3.connect(path)
+            conn.row_factory = sqlite3.Row
+            for statement in db.SCHEMA.split(';\n'):
+                if statement.strip():
+                    conn.execute(statement)
+            for version in range(2, 5):
+                for statement in db.MIGRATIONS[version]:
+                    conn.execute(statement)
+            conn.executemany('INSERT INTO products(sku,title,price_kop,updated_at) VALUES (?,?,?,?)',
+                             [('claude-pro', 'Claude Pro', 210000, NOW), ('proxy', 'Proxy', 90000, NOW)])
             conn.execute('PRAGMA user_version=4')
-            conn.execute('ALTER TABLE products DROP COLUMN section')
-            conn.execute('DROP TABLE outbox')  # the schema of version 6, which an old database did not have
+            conn.commit()
             conn.close()
             conn = db.connect(path)
             self.assertEqual((store.product(conn, 'claude-pro')['price_kop'], store.product(conn, 'proxy')['price_kop']), (200000, 90000))
