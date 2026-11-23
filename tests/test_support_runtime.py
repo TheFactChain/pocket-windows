@@ -258,10 +258,12 @@ class SupportRuntimeTests(unittest.TestCase):
 
     def test_store_prompt_requires_order_evidence_and_policy_precedence(self):
         prompt = runtime.SYSTEM
-        for text in ('support_order', 'регистрации', 'выхода', 'жилой', 'совместим', '12 часов',
-                     'старых заказ', 'один вопрос', 'извин', 'поставщик',
-                     'не проси присылать IP или повторять геопроверку', 'адрес и тип сети по заказу',
-                     'первый вопрос о расхождении геобаз'):
+        self.assertNotIn('жилой', prompt)
+        self.assertNotIn('Спор по расхождению геобаз или типу сети передай человеку', prompt)
+        for text in ('support_order', 'регистрации', 'выхода', 'не резидентские', 'совместим', '12 часов',
+                     'старых заказ', 'один вопрос', 'извин', 'поставщик', 'proxy_check', 'auth_failed', '1500 знаков',
+                     'защитить магазин', 'подтверждает сотрудник', 'kind=consultation',
+                     'не проси присылать IP или повторять геопроверку', 'адрес и тип сети по заказу'):
             self.assertIn(text, prompt)
 
     def test_broker_forces_medium_and_rejects_tools_and_other_models(self):

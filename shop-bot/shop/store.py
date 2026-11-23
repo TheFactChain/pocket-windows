@@ -1425,6 +1425,10 @@ def isp_profiles_for_order(conn, order_id, user_id, now):
     return conn.execute(_ISP_ACCESS + ' AND o.id=? ORDER BY p.id', (user_id, DELIVERED, now, now, order_id)).fetchall()
 
 
+def isp_profiles_for_user(conn, user_id, now):
+    return conn.execute(_ISP_ACCESS + ' ORDER BY p.id', (user_id, DELIVERED, now, now)).fetchall()
+
+
 def proxy_state(row, now):
     """closed, renewing (paid, the owner has not extended it yet), expired, soon (under 7 days) or active."""
     if row['status'] != 'active':

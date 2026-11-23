@@ -15,6 +15,7 @@ except ImportError:
 
 NOW = 5_000_000
 REPORT = 'a' * 32
+ANSWER = {'scope': 'support', 'reply': 'По правилам магазина положена замена.'}
 
 
 def report():
@@ -84,11 +85,14 @@ class AssistantStateTests(unittest.TestCase):
         ticket, _ = tickets.for_message(self.conn, 7, 'Заказ %s: Прокси' % oid, NOW + 3)
         other, _ = tickets.for_message(self.conn, 8, ticket['subject'], NOW + 3)
         context = assistant.context(self.conn, ticket['id'])
-        self.assertEqual(context['support_order'], {
+        expected = {
             'id': oid, 'sku': 'proxy-isp', 'title': order['title'], 'status': 'delivered',
             'paid_at': NOW + 1, 'delivered_at': delivered_at, 'ordered_country': 'США',
-            'ordered_days': 7, 'access_ends_at': ends_at,
-        })
+            'ordered_days': 7, 'access_ends_at': ends_at, 'paid_rub': order['amount_kop'] / 100,
+            'refunded_rub': 0, 'replacements_used': 0, 'qty': 1,
+        }
+        self.assertEqual({key: context['support_order'][key] for key in expected}, expected)
+        self.assertIn('days_left', context['support_order'])
         for private in ('supplier-order', 'supplier-address', '203.0.113.71', 'private-user', 'private-password'):
             self.assertNotIn(private, json.dumps(context, ensure_ascii=False))
         self.assertIsNone(assistant.context(self.conn, other['id'])['support_order'])
@@ -109,7 +113,7 @@ class AssistantStateTests(unittest.TestCase):
         context = assistant.context(self.conn, tid)
         self.assertEqual(context['support_order']['id'], second['id'])
         self.assertIn(second['id'], [item['id'] for item in context['orders']])
-        self.assertIn(second['id'], assistant.consultation_reason(context))
+        self.assertIn(second['id'], assistant.consultation_reason(context, ANSWER))
         assistant.add_message(self.conn, tid, 'user', 'select:4', 'Речь про заказ %s.' % foreign['id'], NOW + 5)
         self.assertIsNone(assistant.context(self.conn, tid)['support_order'])
 
@@ -119,24 +123,25 @@ class AssistantStateTests(unittest.TestCase):
                      'Я не хочу возврат. Где посмотреть срок?', 'Какие есть условия замены?'):
             with self.subTest(text=text):
                 scoped = {'messages': [{'id': 1, 'role': 'user', 'text': text}], 'support_order': order}
-                self.assertIsNone(assistant.consultation_reason(scoped))
+                self.assertIsNone(assistant.consultation_reason(scoped, ANSWER))
         for text in ('Мне можно американский резидентный прокси, либо возврат?', 'Верните деньги за этот заказ.',
                      'Замените прокси, пожалуйста.', 'Хочу полный возврат.', 'Возврат, пожалуйста.',
                      'Можно вернуть деньги за этот заказ?', 'Прошу заменить адрес.', 'Прошу вернуть средства.'):
             with self.subTest(text=text):
                 scoped = {'messages': [{'id': 1, 'role': 'user', 'text': text}], 'support_order': order}
-                self.assertIn(order['id'], assistant.consultation_reason(scoped) or '')
+                self.assertIn(order['id'], assistant.consultation_reason(scoped, ANSWER) or '')
+                self.assertIsNone(assistant.consultation_reason(scoped))  # the model answers first
 
     def test_changed_remedy_while_waiting_for_advice_is_a_new_decision(self):
         scoped = {'messages': [{'id': 1, 'role': 'user', 'text': 'Замените прокси.'}],
                   'support_order': {'id': 'a0b1c2d3'}}
-        reason = assistant.consultation_reason(scoped)
+        reason = assistant.consultation_reason(scoped, ANSWER)
         scoped['last_consultation'] = {'reason': reason, 'answer_pending': True}
         scoped['owner_advice'] = [{'through_message_id': 1}]
         scoped['messages'].append({'id': 2, 'role': 'user', 'text': 'Прошу заменить прокси.'})
-        self.assertIsNone(assistant.consultation_reason(scoped))
+        self.assertIsNone(assistant.consultation_reason(scoped, ANSWER))
         scoped['messages'].append({'id': 3, 'role': 'user', 'text': 'Верните деньги.'})
-        self.assertIn('возврат', assistant.consultation_reason(scoped) or '')
+        self.assertIn('возврат', assistant.consultation_reason(scoped, ANSWER) or '')
 
     def test_consultation_queue_and_pause_are_atomic_and_duplicate_safe(self):
         _, ticket = self.link()
@@ -486,6 +491,43 @@ class AssistantStateTests(unittest.TestCase):
                           'VALUES (?,?,?,?,?,?,?,?,?)', ('paid-order', 7, 'proxy', 'Proxy', 90000, 'paid', NOW, NOW + 1000, NOW))
         self.assertIsNone(assistant.close_resolved(self.conn, ticket['id'], 1, NOW + 10))
         self.assertEqual(tickets.by_id(self.conn, ticket['id'])['status'], 'open')
+
+    def test_only_legal_escalation_and_abuse_skip_the_model(self):
+        for text in ('Чекер пишет хостинг, а не резидентский', 'ASN и whois китайские', 'Верните деньги',
+                     'Где чек?', 'Вы мошенники?', 'Судя по всему не работает', 'Хочу оспорить вывод чекера'):
+            with self.subTest(text=text):
+                self.assertFalse(assistant.requires_human(text))
+        self.assertFalse(assistant.requires_human('Небанальный вопрос про худший пинг'))
+        for text in ('Подам в суд', 'Напишу в Роспотребнадзор', 'Сделаю чарджбэк', 'Оспорю платёж в банке', 'сука', 'Да похуй'):
+            with self.subTest(text=text):
+                self.assertTrue(assistant.requires_human(text))
+
+    def test_order_is_found_without_the_number_and_reply_limit_is_stated(self):
+        import time
+        from shop import seed
+        now = int(time.time())
+        store.seed_products(self.conn, seed.PRODUCTS, now - 100)
+        order = store.create_order(self.conn, 7, 'proxy-isp', 'isp:USA:7', now - 100)
+        store.force_paid(self.conn, order['id'], now - 99)
+        store.claim_isp_purchase(self.conn, order['id'], now - 98)
+        store.bind_isp_purchase(self.conn, order['id'], 'supplier-order')
+        store.deliver_isp(self.conn, order['id'], now - 90, [
+            ('supplier-address', 'USA', now + 7 * 86400, '203.0.113.72', 8000, 9000, 'private-user', 'private-password')])
+        store.log(self.conn, order['id'], 'isp-address-replaced', None, now - 60)
+        ticket, _ = tickets.for_message(self.conn, 7, 'Прокси не работает', now - 50)
+        scoped = assistant.context(self.conn, ticket['id'])
+        self.assertEqual(scoped['support_order']['id'], order['id'])
+        self.assertEqual(scoped['support_order']['replacements_used'], 1)
+        self.assertGreaterEqual(scoped['support_order']['days_left'], 6)
+        notes = next(item['notes'] for item in scoped['catalog'] if item['sku'] == 'proxy-isp')
+        self.assertIn('ip2location', notes)
+        for complaint in ('Прокси не Таиланд', 'Не работает прокси', 'Чекер пишет хостинг', 'CONNECTION_FAILED'):
+            self.assertTrue(assistant.PROXY_COMPLAINT.search(complaint), complaint)
+        self.assertFalse(assistant.PROXY_COMPLAINT.search('Спасибо, всё понятно'))
+        long = {'scope': 'support', 'reply': 'а' * 1999}
+        self.assertEqual(len(assistant.validate_answer(long, scoped)['reply']), 1999)
+        with self.assertRaises(ValueError):
+            assistant.validate_answer({'scope': 'support', 'reply': 'а' * 2001}, scoped)
 
 
 if __name__ == '__main__':

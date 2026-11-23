@@ -24,6 +24,13 @@ REPLACEMENT_REQUEST = re.compile(
     rf'|{REQUEST_INTENT}(?:замену|заменить)\b'
     r'|^замен[ау][\s,]*(?:пожалуйста\s*)?[.!?]*$', re.I)
 
+PROXY_COMPLAINT = re.compile(
+    r'не\s+(?:работа|подключ|откры|гру|гуз|пуска|гоня)|прокси\s+не\b|не\s+т(?:от|а|у|ой)\b|'
+    r'отвал|ошибк|connection|failed|error|стран|гео|локац|хостинг|'
+    r'datacenter|резидент|whois|asn\b|ipinfo|ip2location|\bip\b|айпи|скорост|пинг|тормоз|медлен|китай|лага', re.I)
+PROXY_CHECK_TTL = 300
+UNKNOWN_REPLY = re.compile(r'не\s+могу\s+(?:подтверд|провер|назва|сказа|ответ)|нет\s+(?:подтвержд[её]нн|информац)|не\s+(?:известн|указан)', re.I)
+
 HANDOFF_REPLY = re.compile(
     r'\b(?:передал[аи]?|передам|передаю|передано|передадим|переда[её]м|перенаправ[а-яё]+|уточню)\b'
     r'.{0,80}\b(?:админ[а-яё]*|руководител[а-яё]*|владел[а-яё]*|разработчик[а-яё]*|сотрудник[а-яё]*)\b', re.I | re.S)
@@ -139,11 +146,11 @@ def claim_report(conn, token, user_id, now):
     return tickets.by_id(conn, ticket['id'])
 
 
+# Only legal escalation and abuse skip the model; refunds, geo and IP-type disputes are answered by the rules.
 _HANDOFF_REQUEST = re.compile(
-    r'\b(?:возврат\w*|верни(?:те)?|деньги|оферт\w*|договор\w*|чек\w*|налог\w*|самозанят\w*|нпд|инн|фнс|'
-    r'роспотреб\w*|суд(?:а|е|ом)?|жалоб\w*|претенз\w*|чарджбэк\w*|оспор\w*|мошенн\w*|обман\w*|'
-    r'asn|whois|bgp|broadcast|анонсирован\w*|хостинг\w*|datacenter|fraud|scamalytics|китайск\w*|'
-    r'бля(?:ть|дь)|сука|пизд\w*|хуй\w*|ебан\w*)\b|\bне\s+резидент\w*', re.I)
+    r'\b(?:суд(?:а|е|ом|ебн\w*)?|роспотреб\w*|прокурат\w*|чарджб[эе]к\w*|chargeback|'
+    r'оспор\w*\s+(?:плат[её]ж\w*|оплат\w*|списан\w*|транзакц\w*)|'
+    r'бля(?:ть|дь)|сука|пизд\w*|(?:на|по|ни)?ху[йяеи]\w*|ебан\w*)\b', re.I)
 
 
 def requires_human(text):
@@ -197,9 +204,11 @@ def pause_for_bug(conn, ticket_id, revision):
                      'AND EXISTS (SELECT 1 FROM support_jobs WHERE ticket_id=? AND revision=?)', (ticket_id, ticket_id, revision))
 
 
-def can_send(conn, ticket_id, revision):
+def can_send(conn, ticket_id, revision, consult=False):
+    """consult: the answer that opened an owner consultation may still be delivered while it waits."""
+    modes = "('auto','bug','consult')" if consult else "('auto','bug')"
     row = conn.execute("SELECT j.revision FROM support_jobs j JOIN tickets t ON t.id=j.ticket_id "
-                       "WHERE j.ticket_id=? AND t.status='open' AND t.assistant_mode IN ('auto','bug')", (ticket_id,)).fetchone()
+                       "WHERE j.ticket_id=? AND t.status='open' AND t.assistant_mode IN " + modes, (ticket_id,)).fetchone()
     return row is not None and row['revision'] == revision
 
 
@@ -253,7 +262,7 @@ def consultation_reason(scoped, answer=None):
         return None
     intent = latest['text'].strip()
     order = scoped.get('support_order')
-    if answer is None and order:
+    if answer is not None and order:  # the model first explains the rules to the buyer, then the owner decides the money
         reason = _order_remedy_reason(scoped, order['id'], through)
         previous = scoped.get('last_consultation') or {}
         answering = previous.get('reason') == reason and previous.get('answer_pending')
@@ -263,7 +272,7 @@ def consultation_reason(scoped, answer=None):
         return None
     if STAFF_REQUEST.search(intent):
         return 'Покупатель прямо просит руководителя или сотрудника.'
-    unknown = re.compile(r'не\s+могу\s+(?:подтверд|провер|назва|сказа|ответ)|нет\s+(?:подтвержд[её]нн|информац)|не\s+(?:известн|указан)', re.I)
+    unknown = UNKNOWN_REPLY
     if (answer and answer['scope'] == 'support' and unknown.search(answer['reply'])
             and any(item['role'] == 'assistant' and item.get('id', through + 1) > through and unknown.search(item['text'])
                     for item in scoped.get('messages', [])[-6:])):
@@ -517,13 +526,28 @@ def _support_order(conn, ticket):
     referenced = next((match[1] for item in buyer_messages if (match := ORDER_REFERENCE.search(item['text']))), None)
     subject = ORDER_REFERENCE.match(ticket['subject'])
     order_id = referenced or ticket['order_id'] or (subject[1] if subject else None)
+    now = int(time.time())
+    if not order_id:
+        # The buyer rarely types the order number: one live proxy order, else the latest delivery of the month.
+        live = [row[0] for row in conn.execute(
+            'SELECT DISTINCT o.id FROM orders o JOIN proxies p ON p.user_id=o.user_id AND '
+            '(p.order_id=o.id OR p.id IN (SELECT proxy_id FROM order_proxies WHERE order_id=o.id)) '
+            'WHERE o.user_id=? AND p.ends_at>?', (ticket['user_id'], now))]
+        latest = conn.execute('SELECT id FROM orders WHERE user_id=? AND delivered_at>? ORDER BY delivered_at DESC LIMIT 1',
+                              (ticket['user_id'], now - 30 * 86400)).fetchone()
+        order_id = live[0] if len(live) == 1 else latest[0] if latest else None
     if not order_id:
         return None
-    row = conn.execute('SELECT id,sku,title,status,source,paid_at,delivered_at FROM orders WHERE id=? AND user_id=?',
+    row = conn.execute('SELECT id,sku,title,status,source,paid_at,delivered_at,amount_kop,qty FROM orders WHERE id=? AND user_id=?',
                        (order_id.lower(), ticket['user_id'])).fetchone()
     if row is None:
         return None
     order = dict(row)
+    order['paid_rub'] = order.pop('amount_kop') / 100
+    order['refunded_rub'] = (conn.execute('SELECT COALESCE(SUM(amount_kop),0) FROM shop_refunds WHERE order_id=?',
+                                          (order['id'],)).fetchone()[0] or 0) / 100
+    order['replacements_used'] = conn.execute("SELECT COUNT(*) FROM events WHERE order_id=? AND kind='isp-address-replaced'",
+                                              (order['id'],)).fetchone()[0]
     source = order.pop('source')
     if order['sku'] in seed.PROXY_KINDS:
         country = youproxy.country_of(source) if order['sku'] == youproxy.SKU else None
@@ -534,6 +558,8 @@ def _support_order(conn, ticket):
             'SELECT MIN(ends_at) FROM proxies WHERE user_id=? AND '
             '(order_id=? OR id IN (SELECT proxy_id FROM order_proxies WHERE order_id=?))',
             (ticket['user_id'], order['id'], order['id'])).fetchone()[0]
+        if order['access_ends_at']:
+            order['days_left'] = max(0, (order['access_ends_at'] - now) // 86400)
     return order
 
 
@@ -573,9 +599,10 @@ def context(conn, ticket_id):
         data = json.loads(row['data'])
         reports.append(dict(data, received_at=row['created_at']))
     orders = [dict(row) for row in conn.execute('SELECT id,title,status,created_at,paid_at,delivered_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 5', (ticket['user_id'],))]
-    catalog = [dict(row) for row in conn.execute('SELECT sku,title,price_kop,description,details,includes,period,delivery FROM products WHERE active=1 ORDER BY sort LIMIT 12')]
+    catalog = [dict(row) for row in conn.execute('SELECT sku,title,price_kop,description,details,includes,period,delivery,steps,notes '
+                                                 'FROM products WHERE active=1 ORDER BY sort LIMIT 12')]
     for item in catalog:
-        for key in ('description', 'details', 'includes', 'period', 'delivery'):
+        for key in ('description', 'details', 'includes', 'period', 'delivery', 'steps', 'notes'):
             item[key] = item[key][:2000]
     identity = supervisor.agent_context(conn, ticket['user_id'], int(time.time()))
     result = _redact_value({'ticket_id': ticket_id, 'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
@@ -604,11 +631,11 @@ def validate_answer(answer, scoped_context):
     text = re.sub(r'\*\*([^*\n]+)\*\*|`([^`\n]+)`', lambda span: span[1] or span[2], text)
     text = text.replace('\u2014', '-').replace('\u2013', '-')
     text = '\n'.join(' '.join(line.split()) for line in text.splitlines() if line.strip())
-    if not text or len(text) > 1200:
+    if not text or len(text) > 2000:  # the prompt asks for 1500; Telegram allows 4096
         raise ValueError('empty or too long assistant answer')
     if scope != 'support':
-        text = ('Помогаю только с Pocket Windows, его подключением и заказами в магазине. '
-                'Опиши вопрос по продукту.')
+        text = ('Помогаю с товарами магазина, их подключением и заказами: Pocket Windows, прокси, '
+                'подключение тарифов и консультации. Опиши вопрос по ним.')
         memory = ''
     bug = answer.get('bug')
     validated = None

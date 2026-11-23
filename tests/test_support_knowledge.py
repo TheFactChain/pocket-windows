@@ -11,9 +11,21 @@ class SupportKnowledgeTests(unittest.TestCase):
         self.text = KNOWLEDGE.read_text(encoding='utf-8')
 
     def test_store_policy_in_installed_reference(self):
-        for phrase in ('12 часов', 'позже', 'замен', 'частичн', 'полный', 'геолокац',
-                       'совместим', 'права покупателя по закону', 'старых заказ'):
+        for phrase in ('12 часов', 'позже', 'замен', 'неиспользованные дни', 'полный возврат', 'не являются недостатком',
+                       'совместим', 'ipinfo.io', 'ip2location.com', 'старых заказ', 'подтверждает сотрудник', 'не домашнее'):
             with self.subTest(phrase=phrase): self.assertIn(phrase, self.text.lower())
+        self.assertNotRegex(self.text, r'(?i)жилой или хостинговый')
+
+    def test_reference_numbers_match_the_published_documents(self):
+        legal = (KNOWLEDGE.parents[1] / 'shop-bot' / 'site' / 'legal.py').read_text(encoding='utf-8')
+        for document, reference in (('12 (двенадцати) часов', '12 часов'), ('10 (десяти) календарных дней', '10 календарных дней'),
+                                    ('1 (одна) техническая замена', '1 техническая замена'),
+                                    ('до 3 (трёх) рабочих дней', 'до 3 рабочих дней'), ('48 (сорока восьми) часов', '48 часов'),
+                                    ('не менее 99 %', '99 %'), ('более 2 часов подряд', '2 часов подряд'),
+                                    ('более чем с 2 клиентских устройств', 'более чем с 2 устройств')):
+            with self.subTest(term=reference):
+                self.assertIn(document, legal)
+                self.assertIn(reference, self.text)
 
     def test_reference_is_an_installable_skill(self):
         self.assertTrue(self.text.startswith('---\n'))

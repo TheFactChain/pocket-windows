@@ -105,7 +105,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('tg://user?id=' in item[1] for item in self.bot.sent))
         self.assertEqual(tickets.by_id(self.conn, ticket['id'])['assistant_mode'], 'auto')
 
-    async def test_proxy_dispute_bypasses_model_and_waits_for_one_staff_decision(self):
+    async def test_proxy_dispute_is_answered_by_the_rules_then_waits_for_one_staff_decision(self):
         issued_at = NOW - 2 * 86400
         order = store.create_order(self.conn, 7, 'proxy-isp', 'isp:USA:7', issued_at)
         store.force_paid(self.conn, order['id'], issued_at)
@@ -126,10 +126,17 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         assistant.add_message(self.conn, tid, 'user', 'proxy:country', 'Проверка IP показывает Китай.', NOW + 4)
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 10))
         self.assertTrue(any(m[0] == 7 and 'Проверим адрес' in m[1] for m in self.bot.sent))
+        check = json.loads(tickets.kv_get(self.conn, 'assistant-probe:%d' % tid))
+        self.assertEqual(check['addresses'][0]['ordered'], 'US')
+        for private in ('203.0.113.71', 'synthetic-user', 'synthetic-password'):
+            self.assertNotIn(private, json.dumps(check))
 
-        async def unexpected(context):
-            self.fail('explicit order claims must not reach the customer model before staff advice')
-        self.shop.call_assistant = unexpected
+        async def by_the_rules(context):
+            self.assertIn('paid_rub', context['support_order'])
+            self.assertEqual(context['support_order']['replacements_used'], 0)
+            return {'scope': 'support', 'reply': 'По правилам страна считается верной, если её показывает ipinfo.io или '
+                                                  'ip2location.com. Замену на этот заказ подтверждает сотрудник.'}
+        self.shop.call_assistant = by_the_rules
         self.shop.now = lambda: NOW + 25
         claim = 'Мне можно американский резидентный прокси, либо возврат?'
         assistant.add_message(self.conn, tid, 'user', 'proxy:claim', claim, NOW + 12)
@@ -138,7 +145,9 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         state = assistant.consultation_state(self.conn, tid)
         self.assertIn(order['id'], state['reason'])
         self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'consult')
-        self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 1)
+        buyer = [m[1] for m in self.bot.sent if m[0] == 7]
+        self.assertEqual(len(buyer), 2)
+        self.assertIn('ip2location.com', buyer[-1])
         assistant.add_message(self.conn, tid, 'user', 'proxy:repeat', claim, NOW + 26)
         self.assertIsNone(assistant.claim_job(self.conn, NOW + 30))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM outbox WHERE kind='owner_question'").fetchone()[0], 1)
@@ -165,10 +174,10 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
                 if kind == 'failure':
                     raise RuntimeError('unavailable')
                 if kind == 'bug':
-                    return {'scope': 'support', 'reply': 'Передаю.', 'bug': {'report_id': RID,
+                    return {'scope': 'support', 'reply': 'Сбой в файловом помощнике. Пока открой файлы через общую папку.', 'bug': {'report_id': RID,
                             'source': 'logs/host-files.log', 'quote': 'Unhandled System.NullReferenceException in SMB2 CREATE',
                             'reason': 'Файловый помощник завершился с необработанным исключением.'}}
-                return {'scope': 'support', 'reply': 'Передаю.', 'attention': {'kind': kind, 'quote': quote,
+                return {'scope': 'support', 'reply': 'Проверь выбранный профиль подключения %d.' % index, 'attention': {'kind': kind, 'quote': quote,
                         'reason': 'Нужен совет системного администратора по подключению.'}}
             self.shop.call_assistant = answer
             job = assistant.claim_job(self.conn, NOW + index * 10 + 10)
@@ -180,7 +189,8 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(owner), 6)
         self.assertTrue(any('Файловый помощник завершился' in text for text in owner))
         self.assertFalse(any('NullReferenceException' in text for text in owner))
-        self.assertFalse(any(m[0] == 7 for m in self.bot.sent))
+        # Every model answer reaches the buyer while the owner decides; the failed run has no answer to send.
+        self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 5)
         self.assertFalse(any(m[0] == -1001 and ('tg://user?id=' in m[1] or 'Причина: unclear' in m[1]) for m in self.bot.sent))
 
     async def test_owner_free_chat_publishes_general_fact_without_creating_owner_customer_ticket(self):

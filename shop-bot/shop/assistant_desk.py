@@ -8,12 +8,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from aiogram.types import BufferedInputFile
 from aiohttp import ClientSession, ClientTimeout
-from . import assistant, media, outbox, store, supervisor, texts, tickets
+from . import assistant, isp_probe, media, outbox, store, supervisor, texts, tickets, youproxy
 from .texts import esc
 from .ui import kb
 
 log = logging.getLogger('shop')
 NO_NEXT_STEP = 'Пока не могу подсказать надёжный следующий шаг.'
+WAIT_NOTICE = 'Уточняю детали, отвечу в этом чате.'
 
 
 class MediaBuffer(io.BytesIO):
@@ -255,11 +256,18 @@ class AssistantDesk:
             scoped = await self.db(assistant.context, tid)
             reason = assistant.consultation_reason(scoped)
             if reason:
+                await self.send_out('staff:%d:%d' % (tid, revision), 'text',
+                                    {'chat': ticket['user_id'], 'text': 'Позвал сотрудника, он ответит в этом чате.'})
                 await self.request_owner_advice(tid, revision, reason)
                 return await self.db(assistant.finish_job, tid, revision)
             if not await self.db(assistant.allow_inference, tid, revision, self.now()):
                 if assistant.pending_owner_advice(self.conn, tid) and assistant.can_send(self.conn, tid, revision):
                     return await self.db(assistant.retry_job, tid, revision, self.now(), False)
+                # Without the model a refund or replacement request must still reach the owner.
+                remedy = assistant.consultation_reason(scoped, {'scope': 'support', 'reply': ''})
+                if remedy:
+                    await self.request_owner_advice(tid, revision, remedy)
+                    return await self.db(assistant.finish_job, tid, revision)
                 ticket = tickets.by_id(self.conn, tid)
                 hour = self.now() // 3600
                 if not assistant.quota_notice_sent(self.conn, ticket['user_id'], hour):
@@ -267,6 +275,9 @@ class AssistantDesk:
                                         {'chat': ticket['user_id'], 'text': 'Частые запросы временно приостановлены. Попробуй позже; сотрудник по-прежнему может ответить здесь.',
                                          'assistant_ticket': tid, 'assistant_revision': revision, 'quota_hour': hour})
                 return await self.db(assistant.finish_job, tid, revision)
+            check = await self.proxy_check(tid, ticket['user_id'], scoped)
+            if check:
+                scoped['proxy_check'] = check
             raw = await self.call_assistant(scoped)
             answer = assistant.validate_answer(raw, scoped)
             if raw.get('bug') is not None and answer['bug'] is None:
@@ -280,6 +291,17 @@ class AssistantDesk:
             if reason or answer['bug'] or answer['attention']:
                 evidence = answer['bug'] or answer['attention'] or {}
                 kind = 'bug' if answer['bug'] else evidence.get('kind', 'consultation')
+                # The buyer gets the substantive answer now (diagnosis, what the rules give); the owner decides the rest.
+                if (answer['scope'] == 'support' and not assistant.HANDOFF_REPLY.search(answer['reply'])
+                        and not assistant.UNKNOWN_REPLY.search(answer['reply'])):  # a bare refusal helps nobody
+                    await self.db(assistant.record_scope, tid, revision, answer['scope'], self.now())
+                    await self.send_out('assistant:%d:%d' % (tid, revision), 'text',
+                                        {'chat': ticket['user_id'], 'text': answer['reply'], 'plain': True,
+                                         'assistant_ticket': tid, 'assistant_revision': revision,
+                                         'memory': answer['memory'], 'resolved': False, 'with_consultation': True})
+                elif answer['scope'] == 'support' and kind != 'bug':  # bug: the developer case stays private; else no useful answer to give: no silence, still no talk of a handoff
+                    await self.send_out('staff:%d:%d' % (tid, revision), 'text',
+                                        {'chat': ticket['user_id'], 'text': WAIT_NOTICE})
                 await self.request_owner_advice(tid, revision, reason or evidence['reason'], kind, evidence)
                 return await self.db(assistant.finish_job, tid, revision)
             if assistant.HANDOFF_REPLY.search(answer['reply']):
@@ -302,6 +324,29 @@ class AssistantDesk:
                                                 'failure', {'error': type(error).__name__}, summarize=False)
                 return await self.db(assistant.finish_job, tid, revision)
             await self.db(assistant.retry_job, tid, revision, self.now())
+
+    async def proxy_check(self, tid, user_id, scoped):
+        """On a proxy complaint the shop checks the buyer's own addresses itself, at most every 5 minutes per ticket."""
+        key = 'assistant-probe:%d' % tid
+        saved = json.loads(tickets.kv_get(self.conn, key) or '{}')
+        if saved and self.now() - saved['checked_at'] < assistant.PROXY_CHECK_TTL:
+            return saved
+        buyer = [item for item in scoped.get('messages', []) if item['role'] == 'user']
+        if not buyer or not assistant.PROXY_COMPLAINT.search(buyer[-1]['text']):
+            return None
+        order = scoped.get('support_order') or {}
+        rows = await self.db(store.isp_profiles_for_order, order['id'], user_id, self.now()) if order.get('sku') == youproxy.SKU else []
+        rows = rows or await self.db(store.isp_profiles_for_user, user_id, self.now())
+        if not rows:
+            return None
+        try:
+            result = await asyncio.wait_for(isp_probe.diagnose([tuple(row)[:8] for row in rows]), 25)  # well inside the job lease
+        except Exception as error:  # a failed check must not cost the buyer the answer
+            log.warning('support proxy check failed for ticket %d: %s', tid, type(error).__name__)
+            return None
+        saved = {'checked_at': self.now(), 'addresses': result}
+        await self.db(tickets.kv_set, key, json.dumps(saved))
+        return saved
 
     async def request_owner_advice(self, tid, revision, reason, kind='consultation', evidence=None, summarize=True):
         ticket = tickets.by_id(self.conn, tid)
@@ -462,7 +507,7 @@ class AssistantDesk:
         tid, revision = payload['assistant_ticket'], payload['assistant_revision']
         # An older outbox may still contain the customer handoff announcement.
         if (payload.get('consultation_request') or store.isp_paused(self.conn, payload['chat'])
-                or not assistant.can_send(self.conn, tid, revision)):
+                or not assistant.can_send(self.conn, tid, revision, payload.get('with_consultation', False))):
             return
         if 'quota_hour' in payload and (payload['quota_hour'] != self.now() // 3600
                                        or assistant.quota_notice_sent(self.conn, payload['chat'], payload['quota_hour'])):
