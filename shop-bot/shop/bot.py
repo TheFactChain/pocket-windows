@@ -94,11 +94,13 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
                 return True
             await self.show_terms(target)
             return False
-        message = ('Не удалось проверить подписку. Попробуй ещё раз позже.' if member is None
-                   else 'Чтобы пользоваться магазином, подпишись на наш канал.')
-        await self.show(target, message, kb([('Подписаться на канал', 'https://t.me/TheFactChain')],
-                                           [('Проверить подписку', 'subscription:check')],
-                                           [('Мои заказы', 'orders'), ('Мои прокси', 'pxs')], [('Написать в поддержку', 'sup')]))
+        message = ('❗️ <b>Не удалось проверить подписку</b>\n\nПопробуй нажать «Проверить подписку» чуть позже.' if member is None else
+                   '📣 <b>Доступ к магазину FactChain Store</b>\n\n'
+                   'Чтобы открыть каталог и покупки:\n'
+                   '1. Нажми «Подписаться на канал» и подпишись на @TheFactChain.\n'
+                   '2. Вернись в этот чат и нажми «Проверить подписку».')
+        await self.show(target, message, kb([('Подписаться на канал', 'https://t.me/TheFactChain', 'primary', '📣')],
+                                           [('Проверить подписку', 'subscription:check', 'success', '✅')]))
         return False
 
     async def terms_ok(self, user_id):

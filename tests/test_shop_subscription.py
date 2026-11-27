@@ -81,9 +81,10 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         output = self.output()[-1]
         buttons = [button for row in output.reply_markup.inline_keyboard for button in row]
         self.assertIn('подпиш', output.text.lower())
+        self.assertIn('📣', output.text)
         self.assertIn('https://t.me/TheFactChain', [button.url for button in buttons])
-        self.assertTrue(any(button.callback_data for button in buttons))
-        self.assertFalse(any(button.callback_data == 'cat' for button in buttons))
+        self.assertEqual([button.callback_data for button in buttons if button.callback_data], ['subscription:check'])
+        self.assertFalse(any(button.callback_data in ('cat', 'orders', 'pxs', 'sup') for button in buttons))
 
     async def test_subscriber_can_enter_after_pressing_the_check_button(self):
         await self.update(text='/start')
