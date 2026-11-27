@@ -134,7 +134,7 @@ class ProxyDesk:
                              else buy])
             more.append([('Докупить %s' % texts.PX_KIND[sku].lower(), 'qty:%s:' % sku, None, '➕')])
         if any(row['sku'] == 'proxy' for row in rows):
-            more.append([('Резидентские прокси', 'p:proxy-isp:', None, '🔄'), ('Помочь с переходом', 'sup', None, '💬')])
+            more.append([('ISP-прокси', 'p:proxy-isp:', None, '🔄'), ('Помочь с переходом', 'sup', None, '💬')])
         summary = texts.px_list(rows, now)
         if last:
             summary += '\n\nСтраница %d из %d' % (page + 1, last + 1)
@@ -179,7 +179,7 @@ class ProxyDesk:
                          ('Профиль HTTP', 'px:i:%d:http' % row['id'], None, '📎')])
             rows.append([('Ссылка для Happ', 'px:h:%d' % row['id'], None, '🔗')])
         if row['sku'] == 'proxy':
-            rows.append([('Резидентские прокси', 'p:proxy-isp:', None, '🔄'), ('Помочь с переходом', 'sup', None, '💬')])
+            rows.append([('ISP-прокси', 'p:proxy-isp:', None, '🔄'), ('Помочь с переходом', 'sup', None, '💬')])
         back = 'pxs:' + parts[2] if len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() else 'pxs'
         rows.append([('Назад', back, None, '⬅️')])
         await self.show_screen(call, 'proxy', texts.px_card(row, now, price, list_price, state), kb(*rows))
@@ -231,7 +231,7 @@ class ProxyDesk:
     @staticmethod
     def isp_file(address, protocol):
         return BufferedInputFile(youproxy.profile(address, protocol),
-                                 filename='Residential-%d-%s.json' % (address['proxy_id'], protocol))
+                                 filename='ISP-%d-%s.json' % (address['proxy_id'], protocol))
 
     def isp_happ_text(self, order_id):
         link = proxy_subscription.url(self.link_key, order_id)
@@ -357,8 +357,8 @@ class ProxyDesk:
                 countries = await asyncio.to_thread(youproxy_api.available_countries, key)
             except youproxy.SupplierError:
                 return await self.show_screen(target, 'proxy', '🌐 Список стран временно недоступен. Попробуй позже.', kb(back))
-            header = ('🌐 <b>Резидентские прокси</b>\n'
-                      'Премиум-прокси с личным IP и выдачей после оплаты.\n\n'
+            header = ('🌐 <b>ISP-прокси</b>\n'
+                      'Статический IPv4 с выдачей после оплаты.\n\n'
                       '7 дней за <b>%s</b>\n30 дней за <b>%s</b>' %
                       (rub(youproxy.WEEK_PRICE_KOP), rub(item['price_kop'])))
         else:

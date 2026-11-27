@@ -66,13 +66,82 @@ def mark(item):
 def home(name, proxy_price=''):
     out = ['👋 <b>Привет, %s! Добро пожаловать в FactChain Store.</b>' % esc(name or 'друг')]
     if proxy_price:
-        out.append('💎 <b>Резидентские премиум-прокси %s</b> с постоянным IP. Попробуй на неделю.' % esc(proxy_price))
-    out.append('🛍 В каталоге сетевые подключения и помощь с онлайн-сервисами.')
+        out.append('💎 <b>ISP-прокси %s</b> с автовыдачей после оплаты, плюс подписки на топовые нейросети с ручным оформлением.' % esc(proxy_price))
+    else:
+        out.append('🛍 ISP-прокси выдаются автоматически после оплаты, подписки и остальные услуги оформляем вручную в этом чате.')
+    out.append('🎁 <b>Кэшбэк %d%% на баланс</b> с каждой выполненной подписки и услуги (тратится на любой заказ, включая прокси).' % store.CASHBACK_PERCENT)
     return '\n\n'.join(out)
 
 
 def catalog_text():
-    return '🛍 <b>Каталог</b>\nВыбери раздел.'
+    return '🛍 <b>Каталог товаров</b>\nВыбери нужный раздел.'
+
+
+def balance_text(amount_kop, history):
+    lines_out = [
+        '💰 <b>Твой баланс: %s</b>' % rub(amount_kop),
+        '──────────────────────',
+        'Баланс списывается автоматически при оплате любого товара или ISP-прокси в этом боте.',
+        '',
+        '🎁 <b>Как копить баланс</b>',
+        '– Кэшбэк <b>%d%%</b> с каждой выполненной подписки и услуги от 100 ₽' % store.CASHBACK_PERCENT,
+        '– От <b>3%% до 7%%</b> с заказов друзей по твоей реферальной ссылке',
+    ]
+    labels = {'cashback': 'Кэшбэк за заказ', 'bonus': 'Бонус за друга', 'spend': 'Оплата заказа',
+              'unspend': 'Возврат бонусов', 'cancel': 'Отмена бонуса', 'cashback-cancel': 'Отмена кэшбэка'}
+    if history:
+        lines_out.append('')
+        lines_out.append('📖 <b>Последние операции</b>')
+        for row in history:
+            sign = '+' if row['delta_kop'] > 0 else '-'
+            lines_out.append('– %s%s (%s, %s)' % (sign, rub(abs(row['delta_kop'])), labels.get(row['kind'], row['kind']), date(row['ts'])))
+    return '\n'.join(lines_out)
+
+
+def partner_text():
+    return (
+        '🤝 <b>Стать партнёром FactChain Store</b>\n'
+        '──────────────────────\n\n'
+        'Предлагаем партнёрство авторам каналов, блогов и сообществ про ИИ и технологии.\n\n'
+        '💎 <b>Условия для блогеров и каналов</b>\n'
+        '– Повышенный процент с покупок рефералов с выводом живыми деньгами\n'
+        '– Единоразовые выплаты от <b>500 до 5 000 ₽</b> за рекламную интеграцию\n'
+        '– Именной промокод на скидку для твоей аудитории\n\n'
+        '⭐️ <b>Для всех пользователей</b>\n'
+        '– Реферальная ссылка работает сразу без заявок: от 3% до 7% на баланс с каждого заказа друзей\n\n'
+        'Нажми «Подать заявку», чтобы обсудить условия и подключить партнёрскую ставку.'
+    )
+
+
+def partner_apply_prompt():
+    return (
+        '✍️ <b>Заявка в партнёры FactChain Store</b>\n\n'
+        'Пришли одним сообщением ссылку на канал или блог, примерный охват и удобный формат сотрудничества '
+        '(процент с продаж или разовая интеграция). Ответим в этом чате.'
+    )
+
+
+def cashback_earned(kop):
+    return '🎁 +%s кэшбэка зачислено на твой баланс. Потрать на следующий заказ или статический ISP-прокси.' % rub(kop)
+
+
+def restock_notice(item):
+    return (
+        '🔔 <b>Товар снова в наличии!</b>\n\n'
+        '%s <b>%s</b>\n'
+        '💰 <b>Цена:</b> <b>%s</b>\n\n'
+        'Успей оформить, пока есть свободные места.'
+        % (mark(item), esc(item['title']), rub(item['price_kop']))
+    )
+
+
+def abandoned_order(order):
+    return (
+        '💬 <b>Заказ %s ещё ждёт оплаты</b>\n'
+        '%s (%s)\n\n'
+        'Если не прошла оплата или остался вопрос по активации, просто напиши в этот чат, поможем.'
+        % (esc(order['id']), esc(order['title']), rub(order['amount_kop']))
+    )
 
 
 def profile_text(name, user_id, info):
@@ -120,37 +189,63 @@ def section(info):
     return '\n'.join(out)
 
 
-def product(item, bonus=0, promo=None, discount=0, *, total=None, qty=1):
+def delivery_text(item):
+    """Everything except proxies (and legacy Windows key) is fulfilled manually by the owner."""
+    value = (item['delivery'] or '').strip().rstrip('.')
+    if item['sku'] in seed.PROXY_KINDS or item['sku'] == seed.WINDOWS_PRO_SKU:
+        return value
+    if not value:
+        return 'вручную'
+    return value if 'ручн' in value.lower() else 'вручную, ' + value
+
+
+def product(item, bonus=0, promo=None, discount=0, *, total=None, qty=1, bought_month=0, available=None, waiting=False, sold_out=None):
     """The product card; long cards are sent as text instead of a photo caption."""
+    is_sold_out = (available is not None and available <= 0) if sold_out is None else bool(sold_out)
     head = '%s <b>%s</b>' % (mark(item), esc(item['title']))
     if item['period']:
         head += ', %s' % esc(item['period'])
-    out = [head]
+    out = [head + '\n──────────────────────']
     if item['description']:
         out.append(esc(item['description']))
     steps = lines(item['steps'])
     notes = lines(item['notes'])
     if steps:
-        out.append('\n<b>Как это работает</b>\n' + '\n'.join('%d. %s' % (n, esc(line)) for n, line in enumerate(steps, 1)))
+        out.append('\n⚡️ <b>Что входит и как получить</b>\n' + '\n'.join('– %s' % esc(line) for line in steps))
     if notes:
-        out.append('\n<b>Важно</b>\n' + '\n'.join('• %s' % esc(line) for line in notes))
-    footer = '💰 <b>%s</b>' % rub(item['price_kop'])
+        out.append('\n⚙️ <b>Условия и важное</b>\n' + '\n'.join('– %s' % esc(line) for line in notes))
+    footer = ['💰 <b>Цена:</b> <b>%s</b>' % rub(item['price_kop'])]
     tiers = store.bulk_prices(item)
     if tiers:
-        footer += '\n\n🏷 <b>Оптовые цены</b>\n' + '\n'.join('• От %d шт. по %s' % (n, rub(price)) for n, price in tiers)
+        footer.append('\n🏷 <b>Оптовые цены</b>\n' + '\n'.join('– От %d шт. по %s' % (n, rub(price)) for n, price in tiers))
     if item['extra_price_kop']:
-        footer = '💰 <b>%s</b> за первый IP\n➕ <b>%s</b> за каждый дополнительный' % (rub(item['price_kop']), rub(item['extra_price_kop']))
-    if item['delivery']:
-        footer += '\n⚡️ Выдача %s' % esc(item['delivery'])
+        footer = ['💰 <b>Цена:</b> <b>%s</b> за первый IP\n➕ <b>%s</b> за каждый дополнительный' % (rub(item['price_kop']), rub(item['extra_price_kop']))]
+    if bought_month > 0:
+        footer.append('🔥 <b>Купили за месяц:</b> <b>%d</b>' % bought_month)
+    if is_sold_out:
+        footer.append('📦 <b>Нет в наличии</b> (0 шт.)')
+    elif available is not None and available > 0:
+        footer.append('📦 <b>В наличии:</b> <b>%d шт.</b>' % available)
+    delivery = delivery_text(item)
+    if is_sold_out:
+        footer.append('⚡️ <b>Выдача:</b> временно недоступен')
+        footer.append('🔔 ' + ('Ты уже в списке ожидания, напишем сразу при поступлении.'
+                               if waiting else 'Товар закончился. Нажми кнопку ниже, напишем при поступлении.'))
+    elif delivery:
+        footer.append('⚡️ <b>Выдача:</b> %s' % esc(delivery))
+    net_pay = (item['price_kop'] if total is None else total) - discount - bonus
+    cb = store.cashback_kop(net_pay, item['sku']) if not is_sold_out else 0
+    if cb > 0:
+        footer.append('🎁 <b>Кэшбэк на баланс:</b> +%s (%d%%)' % (rub(cb), store.CASHBACK_PERCENT))
     if discount:
-        footer += ('\n🏷 Промокод %s: скидка %s' % (esc(promo), rub(discount))) if promo else '\n🏷 Скидка постоянного клиента: %s' % rub(discount)
+        footer.append(('🏷 Промокод %s: скидка %s' % (esc(promo), rub(discount))) if promo else '🏷 Скидка постоянного клиента: %s' % rub(discount))
     if bonus:
-        footer += '\n⭐️ Спишем бонусами %s' % rub(bonus)
+        footer.append('⭐️ Спишем бонусами %s' % rub(bonus))
     if tiers:
-        footer += '\n\n📦 Выбрано: <b>%d шт.</b>' % qty
+        footer.append('\n📦 Выбрано: <b>%d шт.</b>' % qty)
     if tiers or discount or bonus:
-        footer += '\n💰 К оплате: <b>%s</b>' % rub((item['price_kop'] if total is None else total) - discount - bonus)
-    out.append('\n' + footer)
+        footer.append('💰 К оплате: <b>%s</b>' % rub(net_pay))
+    out.append('\n' + '\n'.join(footer))
     return '\n'.join(out)
 
 
@@ -203,10 +298,16 @@ def not_found(row):
 
 
 def paid(row, delivery, ask=''):
-    promise = delivery or 'в ближайшее время'
+    promise = (delivery or '').strip().rstrip('.')
+    if not promise:
+        first = '1. Оформляем заказ вручную в ближайшее время.'
+    elif 'ручн' in promise.lower():
+        first = '1. Оформляем заказ: %s.' % esc(promise) if not promise.lower().startswith('вручн') else '1. Оформляем заказ %s.' % esc(promise)
+    else:
+        first = '1. Оформляем заказ вручную, %s.' % esc(promise)
     second = '2. %s Нажми кнопку ниже и пришли ответ одним сообщением.' % esc(ask) if ask else '2. Если понадобятся данные, спросим в этом чате.'
-    return ('✅ <b>Оплата получена</b>\nЗаказ %s: %s\n\n<blockquote>Что дальше\n1. Оформляем заказ, обычно %s.\n%s\n'
-            '3. Когда всё готово, напишем «Выдан».</blockquote>' % (row['id'], esc(row['title']), esc(promise), second))
+    return ('✅ <b>Оплата получена</b>\nЗаказ %s: %s\n\n<blockquote>Что дальше\n%s\n%s\n'
+            '3. Когда всё готово, напишем «Выдан».</blockquote>' % (row['id'], esc(row['title']), first, second))
 
 
 def answer_prompt(ask):
@@ -271,7 +372,19 @@ def ticket_closed_buyer(ticket):
 def ticket_state(ticket):
     if ticket['status'] == 'closed':
         return '✅ закрыто'
-    return '🟡 отвечено' if ticket['last_out'] > ticket['last_in'] else '🔴 ждёт ответа'
+    if ticket['assistant_mode'] == 'auto':
+        return '🤖 ведёт бот'
+    return '🟡 отвечено' if ticket['last_out'] > ticket['last_in'] else '🔴 ждёт человека'
+
+
+def draft_card(ticket_id, reason, draft, facts=''):
+    parts = ['🤖 <b>Черновик по обращению №%d</b> (покупателю НЕ отправлен)' % ticket_id]
+    if reason:
+        parts.append('<b>Причина передачи:</b> %s' % esc(reason[:400]))
+    if facts:
+        parts.append('<b>Факты:</b> %s' % esc(facts[:600]))
+    parts.append('<b>Предлагаемый ответ:</b>\n<blockquote>%s</blockquote>' % esc(draft[:1500]))
+    return '\n\n'.join(parts)
 
 
 def ticket_card(ticket, buyer, orders):
@@ -336,19 +449,19 @@ def ask_other():
 
 
 def help_text(docs):
-    return ('💡 <b>Как это работает</b>\n<blockquote>1. Открой /start, выбери подписку и нажми «Купить».\n2. Оплати по СБП на открывшейся странице.\n'
-            '3. Оплата подтвердится сама, бот напишет об этом.\n4. Выдачу и инструкцию пришлём в этом чате.</blockquote>\n\n'
+    return ('💡 <b>Как это работает</b>\n<blockquote>1. Открой /start, выбери товар и нажми «Оплатить».\n2. Оплати картой или по СБП на открывшейся странице.\n'
+            '3. Оплата подтвердится сама, бот напишет об этом.\n4. ISP-прокси выдаются автоматически после оплаты, остальные товары оформляем вручную в этом чате.</blockquote>\n\n'
             'Если что-то не так, просто напиши сюда: мы ответим в ближайшее время.\n\n%s' % docs)
 
 
-BOT_DESCRIPTION = ('FactChain Store. Резидентские премиум-прокси на 7 и 30 дней с выдачей после оплаты, '
-                   'подписки ChatGPT, помощь с KYC Claude и активация Windows 11 Pro. Нажми «Начать».')
-BOT_SHORT = 'Резидентские прокси, ChatGPT, помощь с KYC Claude и активация Windows. Оплата по СБП.'
+BOT_DESCRIPTION = ('FactChain Store. ISP-прокси на 7 и 30 дней с автоматической выдачей после оплаты, '
+                   'а также подписки на нейросети и помощь с KYC Claude с ручной выдачей в чате. Нажми «Начать».')
+BOT_SHORT = 'ISP-прокси с автовыдачей, подписки на нейросети и KYC Claude с ручной выдачей. Карта и СБП.'
 COMMANDS = (('start', 'Меню'), ('support', 'Тех. поддержка'), ('help', 'Как это работает'))
 
 
 # ----- proxies: the buyer's connections, the discount for regular customers, reminders -----
-PX_KIND = {'proxy': 'Обычный', 'proxy-isp': 'Резидентский', 'proxy-mobile': 'Мобильный'}
+PX_KIND = {'proxy': 'Обычный', 'proxy-isp': 'ISP-прокси', 'proxy-mobile': 'Мобильный'}
 PX_STATE = {'active': ('✅', 'активен'), 'soon': ('⏰', 'скоро заканчивается'), 'expired': ('⌛', 'срок закончился'),
             'renewing': ('🛠', 'оплачено, продлеваем'), 'closed': ('', 'закрыт')}
 

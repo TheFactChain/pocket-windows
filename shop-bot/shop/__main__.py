@@ -40,6 +40,7 @@ async def main():
     bot.session.middleware(net.Resilient(cfg['support_chat']))  # outermost: repeats a call that hit a limit or a network error
     bot.session.middleware(emoji.Fancy())
     await emoji.load_android_icons(bot)
+    await emoji.load_brand_icons(bot, folder=pictures)
     shop = Shop(bot, conn, providers, cfg)
     dispatcher = Dispatcher()
     office = None
@@ -69,21 +70,37 @@ async def main():
     runner = web.AppRunner(make_app(conn, providers, shop.announce, shop.link_key, shop.urls(), cfg.get('support_report_key', ''), cfg['bot_username'], pictures,
                                    member_check=shop.channel_member, youproxy_key=cfg.get('youproxy_api_key', ''),
                                    office=office, uploads=cfg['data'] / 'storefront', banners=cfg['banners'],
-                                   on_order=office_order), access_log_class=ShopAccessLogger)
+                                   on_order=office_order, agent_key=cfg.get('support_agent_key', '')), access_log_class=ShopAccessLogger)
     await runner.setup()
     await web.TCPSite(runner, host, int(port)).start()
     await shop.setup_profile()
     logos = [row[0] for row in conn.execute("SELECT logo FROM products UNION SELECT logo FROM sections")]
     logos.extend(iid for iid, _ in emoji.UI_ICONS.values())
+    logos.extend(item['id'] for item in emoji.BRAND_ICONS)
     pictures_task = asyncio.create_task(emoji.save_pictures(bot, logos, pictures))
     background = asyncio.create_task(shop.background())
     assistant_background = asyncio.create_task(shop.assistant_background())
+    cleaner_task = None
+    cleaner_bot = None
+    if cfg.get('cleaner_token'):
+        from aiogram import F, Router as CleanerRouter
+        cleaner_bot = Bot(cfg['cleaner_token'])
+        cleaner_dp = Dispatcher()
+        cr = CleanerRouter()
+        cr.message.register(shop.on_topic_service_message, F.chat.id == cfg['support_chat'],
+                            F.forum_topic_edited | F.forum_topic_closed | F.forum_topic_reopened)
+        cleaner_dp.include_router(cr)
+        cleaner_task = asyncio.create_task(cleaner_dp.start_polling(cleaner_bot, handle_signals=False))
     try:
         await dispatcher.start_polling(bot)
     finally:
         background.cancel()
         assistant_background.cancel()
         pictures_task.cancel()
+        if cleaner_task:
+            cleaner_task.cancel()
+        if cleaner_bot:
+            await cleaner_bot.session.close()
         await runner.cleanup()
         await bot.session.close()
 

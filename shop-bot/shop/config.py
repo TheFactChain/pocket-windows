@@ -3,7 +3,8 @@ import os
 from pathlib import Path
 
 CREDENTIALS = ('bot-token', 'antilopay-secret-id', 'antilopay-private-key', 'antilopay-callback-key',
-               'lava-api-key', 'lava-webhook-key', 'payanyway-code', 'support-report-key', 'support-agent-key', 'youproxy-api-key', 'telegram-oidc-secret')
+               'lava-api-key', 'lava-webhook-key', 'payanyway-code', 'support-report-key', 'support-agent-key',
+               'youproxy-api-key', 'telegram-oidc-secret', 'cleaner-bot-token')
 
 
 def credential(name):
@@ -31,6 +32,7 @@ def load(environ=os.environ):
         'topic_keep_days': int(environ.get('SHOP_TOPIC_KEEP_DAYS', '30')),
         'topic_limit': int(environ.get('SHOP_TOPIC_LIMIT', '400')),  # live topics in the group; above it the oldest closed ones are deleted early
         'assistant_url': environ.get('SHOP_ASSISTANT_URL', ''),
+        'support_mode': environ.get('SHOP_SUPPORT_MODE', 'hybrid').strip().lower() or 'hybrid',
         'bug_admin': int(environ.get('SHOP_BUG_ADMIN_ID', '0') or 0),
         'sbp_phone': environ.get('SHOP_SBP_PHONE', ''),  # transfers by hand: the number of the owner's card in SBP
         'sbp_bank': environ.get('SHOP_SBP_BANK', 'Т-Банк'),

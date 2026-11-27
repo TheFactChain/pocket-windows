@@ -222,7 +222,7 @@ def access(conn, proxy_id):
 
 def profile(address, protocol):
     return (json.dumps({
-        'schema': 1, 'name': 'Резидентский прокси, %s' % COUNTRIES[address['country']], 'protocol': protocol,
+        'schema': 1, 'name': 'ISP-прокси, %s' % COUNTRIES[address['country']], 'protocol': protocol,
         'host': address['host'], 'port': address['http_port' if protocol == 'http' else 'socks_port'],
         'credentials': {'username': address['login'], 'password': address['password']},
     }, ensure_ascii=False, indent=2) + '\n').encode('utf-8')

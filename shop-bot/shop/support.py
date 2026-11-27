@@ -21,9 +21,10 @@ from .texts import esc
 from .ui import kb
 
 log = logging.getLogger('shop')
-ICON = {'new': '🔴', 'answered': '🟡', 'closed': '✅'}
+ICON = {'bot': '🤖', 'new': '🔴', 'answered': '🟡', 'closed': '✅'}
 WARN_EVERY = 60
 NO_TOPICS_AFTER = 3  # attempts to make a topic before the message goes to the group itself
+QUIET_UNDELIVERED_PREFIXES = ('nudge-pay:', 'renew:', 'pxrem:', 'closed:', 'bonus:')
 
 
 def topic_link(chat_id, topic_id):
@@ -140,7 +141,7 @@ class SupportDesk(AssistantDesk):
             token = net.RETRY_IN_OUTBOX.set(bool(p.get('delivery_order')))
             try:
                 await self.bot.send_message(p['chat'], p['text'], reply_markup=markup,
-                                            **({'parse_mode': None} if p.get('owner_private') or p.get('plain') else {}))
+                                            **({'parse_mode': None} if (p.get('owner_private') and not p.get('html')) or p.get('plain') else {}))
             finally:
                 net.RETRY_IN_OUTBOX.reset(token)
         elif kind == 'isp_ready':
@@ -169,8 +170,10 @@ class SupportDesk(AssistantDesk):
             raise ValueError('unknown outbox kind %r' % kind)
 
     async def report_undelivered(self, row, p, error):
-        """The team learns about a message that did not reach the buyer; for a message that did not reach the team there is only the log."""
+        """The team learns about a message that did not reach the buyer; broadcasts/reminders never spawn junk tickets."""
         if row['kind'] not in ('text', 'copy', 'isp_ready', 'isp_renewed') or p.get('owner_private'):
+            return
+        if row['key'].startswith(QUIET_UNDELIVERED_PREFIXES):
             return
         reason = 'покупатель заблокировал бота' if isinstance(error, TelegramForbiddenError) else 'Telegram не принял сообщение'
         try:
@@ -199,10 +202,19 @@ class SupportDesk(AssistantDesk):
         return '@%s' % buyer['username'] if buyer['username'] else (buyer['name'] or str(user_id))
 
     def topic_name(self, ticket):
-        state = 'closed' if ticket['status'] == 'closed' else ('answered' if ticket['last_out'] > ticket['last_in'] else 'new')
-        waiting = [row['title'] for row in self.conn.execute('SELECT title FROM orders WHERE user_id=? AND status IN (?,?,?) ORDER BY created_at',
-                                                             (ticket['user_id'], store.PAID, store.TAKEN, store.REVIEW))]
-        order = ', 💰 %s' % ', '.join(waiting) if waiting and state != 'closed' else ''
+        if ticket['status'] == 'closed':
+            return ('%s №%d %s' % (ICON['closed'], ticket['id'], self.buyer_label(ticket['user_id'])))[:120]
+        waiting_orders = [row['title'] for row in self.conn.execute(
+            'SELECT title, sku, source FROM orders WHERE user_id=? AND status IN (?,?,?) ORDER BY created_at',
+            (ticket['user_id'], store.PAID, store.TAKEN, store.REVIEW))
+            if not (row['sku'] == 'proxy-isp' and (row['source'] or '').startswith('isp:'))]
+        order = ' 💰' if waiting_orders else ''
+        if ticket['assistant_mode'] == 'auto' and not order:
+            state = 'bot'
+        elif ticket['last_out'] > ticket['last_in'] and ticket['assistant_mode'] == 'human':
+            state = 'answered'
+        else:
+            state = 'new'
         return ('%s №%d %s%s' % (ICON[state], ticket['id'], self.buyer_label(ticket['user_id']), order))[:120]
 
     def card_text_for(self, ticket):
@@ -216,23 +228,37 @@ class SupportDesk(AssistantDesk):
         if ticket['status'] == 'closed':
             return kb([('Открыть снова', 'tk:reopen:%d' % tid)])
         control = ('Ответить самому', 'tk:human:%d' % tid) if ticket['assistant_mode'] == 'auto' else ('Вернуть поддержку', 'tk:auto:%d' % tid)
-        return kb([('Закрыть', 'tk:close:%d' % tid)], [control])
+        return kb([('Закрыть', 'tk:close:%d' % tid), control],
+                  [('🔎 Проверить прокси', 'tk:probe:%d' % tid), ('📎 Файлы прокси', 'tk:pxfiles:%d' % tid)])
 
     async def refresh_ticket(self, ticket):
-        """Topic name and card show the current state; a failure here never blocks the conversation."""
+        """Topic name and card show the current state; skip redundant renames to keep Telegram chat clean."""
         if not ticket['topic_id']:
             return
         chat = self.cfg['support_chat']
-        try:
-            await self.bot.edit_forum_topic(chat_id=chat, message_thread_id=ticket['topic_id'], name=self.topic_name(ticket))
-        except Exception:
-            log.debug('topic name not changed', exc_info=True)
+        new_name = self.topic_name(ticket)
+        cache = getattr(self, '_topic_names', None)
+        if cache is None:
+            cache = self._topic_names = {}
+        if cache.get(ticket['id']) != new_name:
+            try:
+                await self.bot.edit_forum_topic(chat_id=chat, message_thread_id=ticket['topic_id'], name=new_name)
+                cache[ticket['id']] = new_name
+            except Exception:
+                log.debug('topic name not changed', exc_info=True)
         if ticket['card_msg']:
             try:
                 await self.bot.edit_message_text(self.card_text_for(ticket), chat_id=chat, message_id=ticket['card_msg'],
                                                  reply_markup=self.ticket_markup(ticket))
             except Exception:
                 log.debug('card not changed', exc_info=True)
+
+    async def on_topic_service_message(self, message: Message):
+        """Delete noisy forum_topic_edited / closed / reopened service messages immediately."""
+        try:
+            await message.delete()
+        except Exception:
+            log.debug('service message not deleted', exc_info=True)
 
     async def refresh_for_user(self, user_id):
         ticket = tickets.current(self.conn, user_id)
@@ -242,7 +268,12 @@ class SupportDesk(AssistantDesk):
     async def create_topic(self, ticket):
         """A topic and a card for a new ticket. Raises when Telegram refuses: the caller retries."""
         chat = self.cfg['support_chat']
-        topic = await self.bot.create_forum_topic(chat_id=chat, name=self.topic_name(ticket))
+        name = self.topic_name(ticket)
+        topic = await self.bot.create_forum_topic(chat_id=chat, name=name)
+        cache = getattr(self, '_topic_names', None)
+        if cache is None:
+            cache = self._topic_names = {}
+        cache[ticket['id']] = name
         await self.db(tickets.set_topic, ticket['id'], topic.message_thread_id)
         ticket = tickets.by_id(self.conn, ticket['id'])
         card = await self.bot.send_message(chat, self.card_text_for(ticket), message_thread_id=topic.message_thread_id,
@@ -340,6 +371,10 @@ class SupportDesk(AssistantDesk):
         text = message.text or message.caption or ''
         if text.startswith('/'):  # commands, and // for notes among the team
             return
+        reply = getattr(message, 'reply_to_message', None)
+        reply_from = getattr(reply, 'from_user', None) if reply else None
+        if reply_from and getattr(reply_from, 'is_bot', False) and 'Черновик по обращению' in (getattr(reply, 'text', None) or ''):
+            return  # replying to an internal draft card stays internal
         ticket = tickets.by_topic(self.conn, message.message_thread_id)
         if ticket is None:
             return await self.deliver_by_reply(message)
@@ -405,7 +440,8 @@ class SupportDesk(AssistantDesk):
     async def on_ticket_action(self, call: CallbackQuery):
         if not self.is_admin(call.from_user.id):
             return await call.answer('Недоступно.', show_alert=True)
-        _, action, raw = call.data.split(':')
+        parts = call.data.split(':')
+        action, raw = parts[1], parts[2]
         ticket, admin, now = tickets.by_id(self.conn, int(raw)), call.from_user, self.now()
         if ticket is None:
             return await call.answer('Обращение не найдено.', show_alert=True)
@@ -427,6 +463,45 @@ class SupportDesk(AssistantDesk):
             async with self.assistant_lock:
                 await self.db(assistant.set_mode, ticket['id'], action, now)
             await self.refresh_ticket(tickets.by_id(self.conn, ticket['id']))
+        elif action == 'senddraft' and len(parts) == 4:
+            if ticket['status'] != 'open' or store.isp_paused(self.conn, ticket['user_id']):
+                return await call.answer('Обращение закрыто или на паузе.', show_alert=True)
+            rev = int(parts[3])
+            draft = await self.db(assistant.take_draft, ticket['id'], rev)
+            if not draft:
+                return await call.answer('Черновик уже отправлен или устарел.', show_alert=True)
+            async with self.assistant_lock:
+                await self.db(assistant.set_mode, ticket['id'], 'human', now)
+            await self.db(assistant.add_message, ticket['id'], 'human', 'draft:%d:%d' % (ticket['id'], rev), draft['reply'], now)
+            delivery = await self.send_out('draft:%d:%d' % (ticket['id'], rev), 'text',
+                                           {'chat': ticket['user_id'], 'text': draft['reply'], 'plain': True})
+            await self.db(tickets.note_out, ticket['id'], now)
+            badge = '✅ Отправлено клиенту' if delivery == 'done' else ('⏳ В очереди отправки' if delivery == 'queued' else '⚠️ Не доставлено')
+            try:
+                await call.message.edit_reply_markup(reply_markup=kb([(badge, 'tk:noop:%d' % ticket['id'])]))
+            except Exception:
+                pass
+            await self.refresh_ticket(tickets.by_id(self.conn, ticket['id']))
+            return await call.answer(badge)
+        elif action == 'dropdraft' and len(parts) == 4:
+            await self.db(assistant.drop_draft, ticket['id'], int(parts[3]))
+            try:
+                await call.message.edit_reply_markup(reply_markup=kb([('🚫 Черновик отклонён', 'tk:noop:%d' % ticket['id'])]))
+            except Exception:
+                pass
+            return await call.answer('Черновик отклонён.')
+        elif action == 'probe':
+            await call.answer('Проверяю прокси...')
+            note = await self.admin_probe_buyer(ticket)
+            await self.note_in_topic(ticket, note)
+            return
+        elif action == 'pxfiles':
+            await call.answer('Отправляю файлы прокси...')
+            sent = await self.admin_resend_proxy_files(ticket)
+            await self.note_in_topic(ticket, '📎 Переслал покупателю файлы активных прокси (%d).' % sent if sent else '📎 Активных файлов прокси не найдено.')
+            return
+        elif action == 'noop':
+            return await call.answer()
         await call.answer()
 
     # ----- overview and reminders -----

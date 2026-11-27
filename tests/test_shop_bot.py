@@ -161,7 +161,7 @@ class BotScreens(unittest.TestCase):
         target = Target()
         self.run_(self.shop.on_start(target, SimpleNamespace(args=None)))
         self.assertIsInstance(target.shown[-2][1]['reply_markup'], botmod.ReplyKeyboardRemove)
-        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:home', 'cat', 'prof', 'sup:home', 'info'])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat', 'prof', 'bal', 'info', 'sup:home', 'partner'])
         self.assertIn('Привет', target.shown[-1][0])
 
     def test_the_same_shop_banner_stays_above_the_storefront_screens(self):
@@ -179,7 +179,11 @@ class BotScreens(unittest.TestCase):
     def test_the_catalog_lists_the_sections_and_goes_home(self):
         target = Target(data='cat')
         self.run_(self.shop.on_catalog(target))
-        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:', 'sec:chatgpt', 'sec:claude', 'home'])
+        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:', 'sec:chatgpt', 'sec:claude', 'ask-other', 'home'])
+        other = Target(data='ask-other')
+        self.run_(self.shop.on_ask_other(other))
+        self.assertIn('Другая подписка', other.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(other)], ['cat'])
 
     def test_the_profile_shows_the_id_purchases_and_the_bonus_balance(self):
         order = store.create_order(self.conn, 7, 'proxy', '', NOW)
@@ -237,7 +241,7 @@ class BotScreens(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT referrer_id FROM users WHERE id=8').fetchone()[0], 7)
         self.run_(self.shop.on_start(Target(user_id=8), SimpleNamespace(args='r_1')))
         self.assertEqual(self.conn.execute('SELECT referrer_id FROM users WHERE id=8').fetchone()[0], 7)
-        self.assertEqual([b[1] for b in buttons(target)], ['p:proxy-isp:home', 'cat', 'prof', 'sup:home', 'info'])
+        self.assertEqual([b[1] for b in buttons(target)], ['cat', 'prof', 'bal', 'info', 'sup:home', 'partner'])
 
     def test_bonuses_lower_the_price_on_the_card_and_pay_all_of_it_at_once(self):
         store.run(self.conn, "INSERT INTO ledger(user_id, delta_kop, kind, order_id, ts) VALUES (7, 50000, 'bonus', 'x', ?)", (NOW,))
@@ -271,7 +275,7 @@ class BotScreens(unittest.TestCase):
         self.run_(self.shop.on_start(target, SimpleNamespace(args='support')))
         self.assertIn('Обращение №1 открыто', target.shown[-1][0])
         self.assertEqual(tickets.current(self.conn, 7)['subject'], 'Из Pocket Windows')
-        self.assertIn(('create', '🔴 №1 @buyer'), self.fake.calls)
+        self.assertIn(('create', '🤖 №1 @buyer'), self.fake.calls)
         notes = [s for s in self.fake.sent if s[0] == -1001 and 'открыл обращение' in s[1]]
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0][2]['message_thread_id'], 77)
@@ -289,10 +293,10 @@ class BotScreens(unittest.TestCase):
         self.run_(self.shop.on_support(target))
         self.assertIn('Тех. поддержка', target.shown[-1][0])
         self.assertIn('прямо в этот чат', target.shown[-1][0])
-        self.assertEqual([b[1] for b in buttons(target)], ['home'])
+        self.assertEqual([b[1] for b in buttons(target)], ['sup:order', 'sup:proxy', 'sup:pocket', 'home'])
         target = Target(data='sup:home')
         self.run_(self.shop.on_support(target))
-        self.assertEqual([b[1] for b in buttons(target)], ['home'])
+        self.assertEqual([b[1] for b in buttons(target)], ['sup:order', 'sup:proxy', 'sup:pocket', 'home'])
         target = Target(data='orders:home')
         self.run_(self.shop.on_orders(target))
         self.assertEqual([b[1] for b in buttons(target)], ['home'])
@@ -313,14 +317,38 @@ class BotScreens(unittest.TestCase):
         target = Target(data=entries[0][1])
         self.run_(self.shop.on_product(target))
         text = target.shown[-1][0]
-        for part in ('Запрос на верификацию Claude (KYC)', 'Как это работает', 'Важно', 'возврат оплаты', texts.rub(25000)):
+        for part in ('Запрос на верификацию Claude (KYC)', 'Что входит и как получить', 'Условия и важное', 'возврат оплаты', texts.rub(25000)):
             self.assertIn(part, text)
-        self.assertEqual([b[1] for b in buttons(target)], ['b:claude-kyc:', 'sec:claude'])
+        self.assertEqual([b[1] for b in buttons(target)], ['b:claude-kyc:', 'sec:claude', 'home'])
 
     def test_the_card_has_no_extra_buttons_and_back_leads_to_its_section(self):
         target = Target(data='p:chatgpt-go:')
         self.run_(self.shop.on_product(target))
-        self.assertEqual([b[1] for b in buttons(target)], ['b:chatgpt-go:', 'sec:chatgpt'])
+        self.assertEqual([b[1] for b in buttons(target)], ['b:chatgpt-go:', 'sec:chatgpt', 'home'])
+
+    def test_balance_partner_and_waitlist_screens(self):
+        bal = Target(data='bal')
+        self.run_(self.shop.on_balance(bal))
+        self.assertIn('Твой баланс', bal.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(bal)], ['cat', 'ref', 'partner', 'home'])
+        partner = Target(data='partner')
+        self.run_(self.shop.on_partner(partner))
+        self.assertIn('Стать партнёром', partner.shown[-1][0])
+        self.assertEqual([b[1] for b in buttons(partner)], ['partner:apply', 'ref', 'home'])
+        apply = Target(data='partner:apply')
+        self.run_(self.shop.on_partner_apply(apply))
+        self.assertIn('Заявка в партнёры', apply.shown[-1][0])
+        self.assertEqual(self.shop.context[7]['kind'], 'question')
+        from shop import inventory
+        with db.tx(self.conn):
+            inventory.configure(self.conn, 'chatgpt-go', 'tracked', 0, 0, None, 1, NOW, 'empty')
+        empty = Target(data='p:chatgpt-go:')
+        self.run_(self.shop.on_product(empty))
+        self.assertEqual([b[1] for b in buttons(empty)], ['wl:chatgpt-go', 'sec:chatgpt', 'home'])
+        wl = Target(data='wl:chatgpt-go')
+        self.run_(self.shop.on_waitlist(wl))
+        self.assertTrue(store.waitlist_has(self.conn, 'chatgpt-go', 7))
+        self.assertIn('уже в списке ожидания', wl.shown[-1][0])
 
     def test_deep_link_opens_the_product_with_the_source(self):
         target = Target()
@@ -344,7 +372,7 @@ class BotScreens(unittest.TestCase):
         self.run_(self.shop.on_product(target))
         target.message.delete.assert_awaited_once()
         args, kwargs = target.message.answer.await_args
-        self.assertIn('<b>Как это работает</b>', args[0])
+        self.assertIn('<b>Что входит и как получить</b>', args[0])
         self.assertTrue(kwargs['link_preview_options'].is_disabled)
         self.assertIn('b:claude-kyc:', [b.callback_data for row in kwargs['reply_markup'].inline_keyboard for b in row])
 
@@ -1121,7 +1149,24 @@ class PremiumEmoji(unittest.TestCase):
             asyncio.run(emoji.load_android_icons(bot))
             self.assertEqual(emoji.icon_id('🛍'), '123')
             self.assertEqual(emoji.icon_id('🛒'), '456')
+            self.assertEqual(emoji.icon_id('📣'), emoji.IDS['📣'])
             self.assertIn('<tg-emoji emoji-id="789">🎁</tg-emoji>', emoji.dress('🎁 Скидка'))
+
+    def test_brand_pack_loads_app_set_and_writes_manifest(self):
+        stickers = [SimpleNamespace(emoji='🤖', custom_emoji_id='9001'),
+                    SimpleNamespace(emoji='🔥', custom_emoji_id='9002'),
+                    SimpleNamespace(emoji='🔥', custom_emoji_id='9002')]
+        bot = SimpleNamespace(get_sticker_set=AsyncMock(return_value=SimpleNamespace(stickers=stickers)))
+        original = list(emoji.BRAND_ICONS)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                out = Path(folder)
+                asyncio.run(emoji.load_brand_icons(bot, 'app_set', folder=out))
+                self.assertEqual([item['id'] for item in emoji.BRAND_ICONS], ['9001', '9002'])
+                manifest = json.loads((out / 'app_set.json').read_text(encoding='utf-8'))
+                self.assertEqual([item['id'] for item in manifest], ['9001', '9002'])
+        finally:
+            emoji.BRAND_ICONS[:] = original
 
     def test_without_buttons_there_is_no_keyboard(self):
         self.assertIsNone(ui.kb())
@@ -1191,10 +1236,11 @@ class SupportDesk(unittest.TestCase):
         message = self.buyer_writes()
         ticket = self.ticket()
         self.assertEqual((ticket['status'], ticket['topic_id'], ticket['assignee']), ('open', 77, None))
-        self.assertIn(('create', '🔴 №1 @buyer'), self.fake.calls)
+        self.assertIn(('create', '🤖 №1 @buyer'), self.fake.calls)
         card = [s for s in self.fake.sent if '🎫' in s[1]][0]
         self.assertEqual(card[2]['message_thread_id'], 77)
-        self.assertEqual([b.callback_data for row in card[2]['reply_markup'].inline_keyboard for b in row], ['tk:close:1', 'tk:human:1'])
+        self.assertEqual([b.callback_data for row in card[2]['reply_markup'].inline_keyboard for b in row],
+                         ['tk:close:1', 'tk:human:1', 'tk:probe:1', 'tk:pxfiles:1'])
         self.assertEqual(self.fake.copied[-1][3]['message_thread_id'], 77)
         self.assertIn('Обращение №1 принято', message.shown[-1][0])
 
@@ -1321,7 +1367,7 @@ class SupportDesk(unittest.TestCase):
         outcome = store.apply_result(self.conn, pid, 'success', 90000, 'RUB', NOW + 1)
         self.run_(self.shop.announce(outcome))
         self.buyer_writes('когда выдадите?')
-        self.assertEqual([c for c in self.fake.calls if c[0] == 'create'], [('create', '🔴 №1 @buyer, 💰 Proxy Обычный для Pocket')])
+        self.assertEqual([c for c in self.fake.calls if c[0] == 'create'], [('create', '🔴 №1 @buyer 💰')])
         card = [s for s in self.fake.sent if s[1].startswith('<b>Заказ %s' % order['id']) and s[0] == -1001][0]
         self.assertEqual(card[2]['message_thread_id'], 77)
         self.assertEqual(sent_buttons(card), ['a:take:' + order['id'], 'a:done:' + order['id'], 'a:ref:' + order['id']])

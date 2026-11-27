@@ -1,10 +1,13 @@
 """Private report claims and durable support work. No model is allowed to choose a buyer or execute an action."""
+import hashlib
+import io
 import json
 import re
 import secrets
 import time
+import zipfile
 from .db import tx
-from . import media, seed, supervisor, tickets, youproxy
+from . import media, seed, supervisor, texts, tickets, youproxy
 
 REPORT_ID = re.compile(r'[a-f0-9]{32}\Z')
 TOKEN = re.compile(r'[A-Za-z0-9_-]{32}\Z')
@@ -146,11 +149,120 @@ def claim_report(conn, token, user_id, now):
     return tickets.by_id(conn, ticket['id'])
 
 
-# Only legal escalation and abuse skip the model; refunds, geo and IP-type disputes are answered by the rules.
+# Legal escalation and abuse skip autonomous replies and go straight to human/draft review.
 _HANDOFF_REQUEST = re.compile(
     r'\b(?:суд(?:а|е|ом|ебн\w*)?|роспотреб\w*|прокурат\w*|чарджб[эе]к\w*|chargeback|'
     r'оспор\w*\s+(?:плат[её]ж\w*|оплат\w*|списан\w*|транзакц\w*)|'
-    r'бля(?:ть|дь)|сука|пизд\w*|(?:на|по|ни)?ху[йяеи]\w*|ебан\w*)\b', re.I)
+    r'бля(?:ть|дь)|сука|пизд\w*|пидор\w*|долбо[её]б\w*|мудак\w*|у[её]б\w*|'
+    r'(?:на|по|ни)?ху[йяеи]\w*|ебан\w*)\b', re.I)
+
+MAX_BOT_TURNS_WITHOUT_HUMAN = 3
+ZIP_MAX_BYTES = 5 * 1024 * 1024
+ZIP_MAX_FILES = 60
+ZIP_MAX_UNCOMPRESSED = 1024 * 1024
+ZIP_ALLOWED_EXT = ('.txt', '.json', '.jsonl', '.log')
+
+
+def ingest_zip_report(conn, ticket_id, user_id, zip_bytes, now):
+    """Safely extract diagnostic text logs from a customer-uploaded ZIP and bind them to the ticket."""
+    if not zip_bytes or len(zip_bytes) > ZIP_MAX_BYTES:
+        raise ValueError('zip report too large')
+    logs, missing = [], []
+    total_uncompressed = 0
+    release_id = ''
+    gateway_version = ''
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        infos = archive.infolist()
+        if len(infos) > ZIP_MAX_FILES:
+            raise ValueError('too many files in zip')
+        for info in infos:
+            if info.is_dir():
+                continue
+            name = info.filename.replace('\\', '/').lstrip('/')
+            parts = [p for p in name.split('/') if p]
+            if not parts or '..' in parts or len(name) > 260:
+                continue
+            if not name.lower().endswith(ZIP_ALLOWED_EXT):
+                continue
+            with archive.open(info) as fp:
+                raw = fp.read(128 * 1024 + 1)
+            if len(raw) > 128 * 1024 or total_uncompressed + len(raw) > ZIP_MAX_UNCOMPRESSED:
+                missing.append(name)
+                continue
+            total_uncompressed += len(raw)
+            text = redact(raw.decode('utf-8', errors='replace'))[:44 * 1024]
+            if not text.strip():
+                continue
+            logs.append({'source': name, 'text': text})
+            if name.endswith('diagnostics.json') and not release_id:
+                try:
+                    parsed = json.loads(text)
+                    release_id = str(parsed.get('release_id') or '')[:80]
+                    gateway_version = str(parsed.get('gateway_version') or '')[:80]
+                except Exception:
+                    pass
+            if len(logs) >= 24 or sum(len(x['text'].encode('utf-8')) for x in logs) > 220 * 1024:
+                break
+    if not logs:
+        raise ValueError('no readable diagnostic logs in zip')
+    report_id = hashlib.sha256(('%d:%d:' % (ticket_id, user_id)).encode('ascii') + zip_bytes).hexdigest()[:32]
+    data = _redact_value({
+        'report_id': report_id,
+        'what': 'ZIP-архив отчёта, присланный покупателем в чат.',
+        'steps': '',
+        'release_id': release_id,
+        'gateway_version': gateway_version,
+        'logs': logs,
+        'missing_sources': missing[:20],
+        'issue_number': None,
+    })
+    with tx(conn):
+        existing = conn.execute('SELECT report_id FROM support_reports WHERE report_id=?', (report_id,)).fetchone()
+        if not existing:
+            conn.execute(
+                'INSERT INTO support_reports(report_id,claim_token,created_at,expires_at,user_id,ticket_id,data) VALUES (?,?,?,?,?,?,?)',
+                (report_id, secrets.token_urlsafe(24), now, now + 86400, user_id, ticket_id, json.dumps(data, ensure_ascii=False)),
+            )
+    return {'report_id': report_id, 'files': len(logs), 'release_id': release_id}
+
+
+def save_draft(conn, ticket_id, revision, reply, reason, facts, now):
+    with tx(conn):
+        _save_state(conn, 'assistant-draft:%d:%d' % (ticket_id, revision), {
+            'ticket_id': ticket_id, 'revision': revision, 'reply': redact(reply)[:2000],
+            'reason': redact(reason)[:400], 'facts': redact(facts)[:600], 'status': 'pending', 'created_at': now,
+        })
+
+
+def take_draft(conn, ticket_id, revision):
+    key = 'assistant-draft:%d:%d' % (ticket_id, revision)
+    with tx(conn):
+        state = _state(conn, key)
+        if not state or state.get('status') != 'pending':
+            return None
+        state['status'] = 'sent'
+        _save_state(conn, key, state)
+        return state
+
+
+def drop_draft(conn, ticket_id, revision):
+    key = 'assistant-draft:%d:%d' % (ticket_id, revision)
+    with tx(conn):
+        state = _state(conn, key)
+        if state and state.get('status') == 'pending':
+            state['status'] = 'dropped'
+            _save_state(conn, key, state)
+
+
+def consecutive_bot_turns(conn, ticket_id):
+    rows = conn.execute('SELECT role FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 12', (ticket_id,)).fetchall()
+    turns = 0
+    for r in rows:
+        if r['role'] == 'human':
+            break
+        if r['role'] == 'assistant':
+            turns += 1
+    return turns
 
 
 def requires_human(text):
@@ -209,7 +321,12 @@ def can_send(conn, ticket_id, revision, consult=False):
     modes = "('auto','bug','consult')" if consult else "('auto','bug')"
     row = conn.execute("SELECT j.revision FROM support_jobs j JOIN tickets t ON t.id=j.ticket_id "
                        "WHERE j.ticket_id=? AND t.status='open' AND t.assistant_mode IN " + modes, (ticket_id,)).fetchone()
-    return row is not None and row['revision'] == revision
+    if row is None or row['revision'] != revision:
+        return False
+    last_msg = conn.execute('SELECT role FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 1', (ticket_id,)).fetchone()
+    if last_msg is not None and last_msg['role'] == 'human':
+        return False
+    return True
 
 
 def finish_job(conn, ticket_id, revision):
@@ -599,17 +716,42 @@ def context(conn, ticket_id):
         data = json.loads(row['data'])
         reports.append(dict(data, received_at=row['created_at']))
     orders = [dict(row) for row in conn.execute('SELECT id,title,status,created_at,paid_at,delivered_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 5', (ticket['user_id'],))]
-    catalog = [dict(row) for row in conn.execute('SELECT sku,title,price_kop,description,details,includes,period,delivery,steps,notes '
-                                                 'FROM products WHERE active=1 ORDER BY sort LIMIT 12')]
+    catalog = [dict(row) for row in conn.execute(
+        "SELECT p.sku,p.title,p.price_kop,p.description,p.details,p.includes,p.period,p.delivery,p.steps,p.notes "
+        "FROM products p LEFT JOIN sections s ON s.key=p.section "
+        "WHERE p.active=1 AND p.section!='hidden' AND (s.key IS NULL OR s.active=1) "
+        "ORDER BY p.sort, p.title LIMIT 50")]
     for item in catalog:
+        item['delivery'] = texts.delivery_text(item)
         for key in ('description', 'details', 'includes', 'period', 'delivery', 'steps', 'notes'):
             item[key] = item[key][:2000]
     identity = supervisor.agent_context(conn, ticket['user_id'], int(time.time()))
-    result = _redact_value({'ticket_id': ticket_id, 'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
-                            'attachments': attachments,
-                            'messages': messages, 'history': history, 'customer_memory': memory, 'owner_advice': advice,
-                            'last_consultation': last_consultation, 'reports': reports, 'orders': orders, 'catalog': catalog,
-                            'support_order': _support_order(conn, ticket)})
+    now = int(time.time())
+    terms_row = conn.execute(
+        'SELECT accepted_at, versions FROM terms_acceptance WHERE user_id=? ORDER BY accepted_at DESC LIMIT 1',
+        (ticket['user_id'],)).fetchone()
+    isp_q = conn.execute(
+        'SELECT r.order_id, r.state, r.needs_review FROM isp_requests r JOIN orders o ON o.id=r.order_id '
+        'WHERE o.user_id=? ORDER BY r.started_at DESC LIMIT 1', (ticket['user_id'],)).fetchone()
+    user_proxies = [{
+        'id': row['id'], 'sku': row['sku'],
+        'label': re.sub(r',?\s*\b(?:\d{1,3}\.){3}\d{1,3}\b', '', row['label'] or '').strip(' ,'),
+        'status': row['status'], 'ends_at': row['ends_at'],
+    } for row in conn.execute(
+        "SELECT id, sku, label, status, ends_at FROM proxies WHERE user_id=? AND status!='closed' ORDER BY ends_at DESC LIMIT 10",
+        (ticket['user_id'],))]
+    result = _redact_value({
+        'ticket_id': ticket_id, 'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
+        'attachments': attachments,
+        'messages': messages, 'history': history[-4:], 'customer_memory': memory, 'owner_advice': advice,
+        'last_consultation': last_consultation, 'reports': reports, 'orders': orders, 'catalog': catalog,
+        'support_order': _support_order(conn, ticket),
+        'terms_accepted': bool(terms_row),
+        'terms_accepted_at': terms_row['accepted_at'] if terms_row else None,
+        'isp_queue': dict(isp_q) if isp_q else None,
+        'user_proxies': user_proxies,
+        'bot_turns': consecutive_bot_turns(conn, ticket_id),
+    })
     # Keep the newest question and report within the runtime's request limit; full history remains in SQLite.
     for name, keep in (('history', 0), ('messages', 2), ('catalog', 1), ('reports', 1)):
         while len(result[name]) > keep and len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 450 * 1024:
@@ -666,9 +808,10 @@ def validate_answer(answer, scoped_context):
     resolved = bool(scope == 'support' and answer.get('resolved') and not validated and not checked_attention
                     and latest.get('role') == 'user' and len(confirmation) <= 300 and '?' not in confirmation
                     and not re.search(r'\b(?:не|но|однако|пока|снова|как|почему|где|когда|ещ[её])\b', confirmation)
-                    and re.search(r'\b(?:вс[её]\s+работает|заработал[оа]?|получилось|проблема\s+решена|можно\s+закрывать|закрывайте)\b', confirmation))
+                    and re.search(r'\b(?:вс[её]\s+работает|заработал[оа]?|получилось|проблема\s+решена|можно\s+закрывать|закрывайте|понял[а]?,?\s*спасибо|принял[а]?,?\s*спасибо|вс[её]\s+понятно)\b', confirmation))
     return {'reply': text, 'bug': validated, 'scope': scope, 'attention': checked_attention,
-            'resolved': resolved, 'memory': redact(memory)[:2500]}
+            'resolved': resolved, 'memory': redact(memory)[:2500],
+            'escalate': bool(answer.get('escalate', False)), 'escalate_reason': redact(str(answer.get('escalate_reason') or ''))[:400]}
 
 
 def purge(conn, now, days=30):

@@ -130,7 +130,7 @@ class IspCheckoutTests(unittest.IsolatedAsyncioTestCase):
         catalog = Target()
         await self.shop.show_catalog(catalog)
         self.assertEqual(catalog.shown[-1][1]['reply_markup'].inline_keyboard[0][0].style, 'primary')
-        countries = Target(data=buttons(home)[0][1])
+        countries = Target(data='p:proxy-isp:home')
         with (patch.object(youproxy_api, 'available_countries', return_value={'DEU', 'USA'}),
               patch.dict(emoji.UI_ICONS, {'📅': ('1111', '📅')})):
             await self.shop.on_product(countries)
@@ -141,7 +141,7 @@ class IspCheckoutTests(unittest.IsolatedAsyncioTestCase):
             await self.shop.on_qty_number(terms)
             rows = terms.shown[-1][1]['reply_markup'].inline_keyboard
             self.assertEqual([row[0].icon_custom_emoji_id for row in rows[:2]], ['1111', '1111'])
-            self.assertEqual(buttons(terms)[-1], ('Назад', buttons(home)[0][1]))
+            self.assertEqual(buttons(terms)[-1], ('Назад', 'p:proxy-isp:home'))
             amount = Target(data=buttons(terms)[0][1])
             await self.shop.on_qty_number(amount)
             step = buttons(amount)
@@ -155,7 +155,7 @@ class IspCheckoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('700 ₽', amount.shown[-1][0])
             self.assertIn('Выгода 10%', amount.shown[-1][0])
             self.assertIn('от 390 ₽', home.shown[-1][0])
-            self.assertNotIn('%', home.shown[-1][0])
+            self.assertNotIn('скидк', home.shown[-1][0].lower())
             self.assertEqual(buttons(catalog)[0][0].removeprefix("🌐 "), 'ISP-прокси от 390 ₽')
             self.assertNotIn('%', countries.shown[-1][0])
             self.assertNotIn('%', terms.shown[-1][0])
@@ -460,7 +460,7 @@ class IspCheckoutTests(unittest.IsolatedAsyncioTestCase):
         chat, media, _ = self.shop.bot.albums[0]
         self.assertEqual(chat, 7)
         self.assertEqual([item.media.filename for item in media],
-                         ['Residential-%d-http.json' % proxy['id'], 'Residential-%d-socks5.json' % proxy['id']])
+                         ['ISP-%d-http.json' % proxy['id'], 'ISP-%d-socks5.json' % proxy['id']])
         options = [json.loads(item.media.data) for item in media]
         self.assertEqual([(row['protocol'], row['port']) for row in options], [('http', 8000), ('socks5', 8001)])
         self.shop.now = lambda: NOW + 31

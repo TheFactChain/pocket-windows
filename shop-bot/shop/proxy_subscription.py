@@ -37,7 +37,7 @@ def add_routes(app, conn, key):
         now = int(time.time())
         lines = []
         for item in store.isp_profiles_for_order(conn, order_id, order['user_id'], now):
-            title = 'Резидентский прокси ' + youproxy.COUNTRIES[item['country']]
+            title = 'ISP-прокси ' + youproxy.COUNTRIES[item['country']]
             lines.append('socks://%s:%s@%s:%d#%s' % (
                 quote(item['login'], safe=''), quote(item['password'], safe=''),
                 item['host'], item['socks_port'], quote(title, safe='')))

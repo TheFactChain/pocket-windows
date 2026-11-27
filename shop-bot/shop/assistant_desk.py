@@ -26,7 +26,8 @@ class MediaBuffer(io.BytesIO):
 
 class AssistantDesk:
     def assistant_enabled(self):
-        return bool(self.cfg.get('assistant_url') and self.cfg.get('support_agent_key'))
+        return (self.cfg.get('support_mode', 'hybrid') != 'off'
+                and bool(self.cfg.get('assistant_url') and self.cfg.get('support_agent_key')))
 
     @staticmethod
     def media_descriptor(message):
@@ -37,9 +38,14 @@ class AssistantDesk:
         clip = getattr(message, 'voice', None) or getattr(message, 'audio', None) or getattr(message, 'document', None)
         if clip is not None:
             mime = getattr(clip, 'mime_type', None) or ('audio/ogg' if getattr(message, 'voice', None) else '')
+            fname = (getattr(clip, 'file_name', None) or '').lower()
+            size = getattr(clip, 'file_size', 0) or 0
+            if (fname.endswith('.zip') or mime in ('application/zip', 'application/x-zip-compressed')) and size <= assistant.ZIP_MAX_BYTES:
+                return {'kind': 'zip', 'file_id': clip.file_id, 'mime': mime if mime in media.ZIP_MIMES else 'application/zip',
+                        'size': size, 'duration': 0}
             if mime in media.IMAGE_MIMES | media.AUDIO_MIMES:
                 return {'kind': 'image' if mime in media.IMAGE_MIMES else 'audio', 'file_id': clip.file_id,
-                        'mime': mime, 'size': getattr(clip, 'file_size', 0) or 0, 'duration': getattr(clip, 'duration', 0) or 0}
+                        'mime': mime, 'size': size, 'duration': getattr(clip, 'duration', 0) or 0}
         return None
 
     async def process_support_media(self, job):
@@ -48,9 +54,14 @@ class AssistantDesk:
             if result is None:
                 buffer = MediaBuffer()
                 await self.bot.download(job['descriptor']['file_id'], destination=buffer, timeout=30)
-                result = await self.call_support_runtime('/v1/media', {'kind': job['descriptor']['kind'],
-                                                         'mime': job['descriptor']['mime'],
-                                                         'data': base64.b64encode(buffer.getvalue()).decode('ascii')}, 300000)
+                if job['descriptor']['kind'] == 'zip':
+                    info = await self.db(assistant.ingest_zip_report, job['ticket_id'], job['user_id'], buffer.getvalue(), self.now())
+                    result = {'kind': 'zip', 'text': 'отчёт %s (%d файлов, версия %s)' % (
+                        info['report_id'][:8], info['files'], info['release_id'] or 'не указана')}
+                else:
+                    result = await self.call_support_runtime('/v1/media', {'kind': job['descriptor']['kind'],
+                                                             'mime': job['descriptor']['mime'],
+                                                             'data': base64.b64encode(buffer.getvalue()).decode('ascii')}, 300000)
                 await self.db(media.save_result, job['key'], result, self.now())
             if job['owner_request']:
                 if job['user_id'] != self.cfg.get('bug_admin'):
@@ -250,7 +261,7 @@ class AssistantDesk:
     async def answer_with_assistant(self, job):
         tid, revision = job['ticket_id'], job['revision']
         ticket = tickets.by_id(self.conn, tid)
-        if ticket and store.isp_paused(self.conn, ticket['user_id']):
+        if ticket and (store.isp_paused(self.conn, ticket['user_id']) or not assistant.can_send(self.conn, tid, revision)):
             return await self.db(assistant.finish_job, tid, revision)
         try:
             scoped = await self.db(assistant.context, tid)
@@ -288,18 +299,31 @@ class AssistantDesk:
                 return await self.db(assistant.finish_job, tid, revision)
             repeated = assistant.suppress_repeated_consultation(scoped, answer)
             reason = None if repeated else assistant.consultation_reason(scoped, answer)
+            mode = self.cfg.get('support_mode', 'hybrid')
+            bot_turns = scoped.get('bot_turns', 0)
+            use_draft = (mode == 'draft' or bool(answer.get('escalate'))
+                         or (bot_turns >= assistant.MAX_BOT_TURNS_WITHOUT_HUMAN and not (reason or answer['bug'] or answer['attention'])))
+            if use_draft:
+                why = (answer.get('escalate_reason') or reason
+                       or ('Режим черновиков (SHOP_SUPPORT_MODE=draft)' if mode == 'draft'
+                           else 'Достигнут лимит %d шагов бота без решения' % assistant.MAX_BOT_TURNS_WITHOUT_HUMAN))
+                facts = self._draft_facts(scoped, check or raw.get('proxy_check'))
+                posted = await self.post_draft_card(tid, revision, answer['reply'], why, facts)
+                if posted and mode != 'draft':
+                    await self.send_out('staff:%d:%d' % (tid, revision), 'text',
+                                        {'chat': ticket['user_id'], 'text': 'Передал обращение специалисту, ответим в этом чате.'})
+                return await self.db(assistant.finish_job, tid, revision)
             if reason or answer['bug'] or answer['attention']:
                 evidence = answer['bug'] or answer['attention'] or {}
                 kind = 'bug' if answer['bug'] else evidence.get('kind', 'consultation')
-                # The buyer gets the substantive answer now (diagnosis, what the rules give); the owner decides the rest.
                 if (answer['scope'] == 'support' and not assistant.HANDOFF_REPLY.search(answer['reply'])
-                        and not assistant.UNKNOWN_REPLY.search(answer['reply'])):  # a bare refusal helps nobody
+                        and not assistant.UNKNOWN_REPLY.search(answer['reply'])):
                     await self.db(assistant.record_scope, tid, revision, answer['scope'], self.now())
                     await self.send_out('assistant:%d:%d' % (tid, revision), 'text',
                                         {'chat': ticket['user_id'], 'text': answer['reply'], 'plain': True,
                                          'assistant_ticket': tid, 'assistant_revision': revision,
                                          'memory': answer['memory'], 'resolved': False, 'with_consultation': True})
-                elif answer['scope'] == 'support' and kind != 'bug':  # bug: the developer case stays private; else no useful answer to give: no silence, still no talk of a handoff
+                elif answer['scope'] == 'support' and kind != 'bug':
                     await self.send_out('staff:%d:%d' % (tid, revision), 'text',
                                         {'chat': ticket['user_id'], 'text': WAIT_NOTICE})
                 await self.request_owner_advice(tid, revision, reason or evidence['reason'], kind, evidence)
@@ -325,14 +349,126 @@ class AssistantDesk:
                 return await self.db(assistant.finish_job, tid, revision)
             await self.db(assistant.retry_job, tid, revision, self.now())
 
+    @staticmethod
+    def _draft_facts(scoped, check):
+        parts = []
+        order = scoped.get('support_order')
+        if order:
+            parts.append('Заказ %s (%s, %s, %s ₽)' % (order['id'], order['title'], order['status'], int(order.get('paid_rub', 0))))
+        if scoped.get('terms_accepted'):
+            parts.append('Оферта принята')
+        if check and check.get('addresses'):
+            addr_s = ', '.join('%s=%s (ipinfo=%s, ip2loc=%s, %sms)' % (
+                a.get('ordered'), a.get('status'), a.get('ipinfo'), a.get('ip2location'), a.get('ms')) for a in check['addresses'])
+            parts.append('Прокси: ' + addr_s)
+        if scoped.get('isp_queue'):
+            q = scoped['isp_queue']
+            parts.append('Очередь ISP: %s (review=%s)' % (q.get('state'), q.get('needs_review')))
+        return '; '.join(parts)
+
+    async def post_draft_card(self, tid, revision, reply, reason, facts=''):
+        """Post one clean draft card in the topic before switching to human (🔴), so a failure never strands the ticket."""
+        ticket = tickets.by_id(self.conn, tid)
+        if ticket is None or not assistant.can_send(self.conn, tid, revision):
+            return False
+        await self.db(assistant.save_draft, tid, revision, reply, reason, facts, self.now())
+        card_text = texts.draft_card(tid, reason, reply, facts)
+        markup = kb([('✅ Отправить клиенту', 'tk:senddraft:%d:%d' % (tid, revision), 'success'),
+                     ('🚫 Отклонить', 'tk:dropdraft:%d:%d' % (tid, revision))])
+        for attempt in (0, 1):
+            try:
+                thread = await self.ensure_topic(ticket, reopen=False)
+                await self.bot.send_message(self.cfg['support_chat'], card_text, reply_markup=markup,
+                                            **({'message_thread_id': thread} if thread else {}))
+                break
+            except Exception as err:
+                if attempt == 0 and ('thread' in str(err).lower() or 'topic' in str(err).lower()):
+                    await self.db(tickets.set_topic, tid, None)
+                    ticket = tickets.by_id(self.conn, tid)
+                    continue
+                raise
+        async with self.assistant_lock:
+            if not assistant.can_send(self.conn, tid, revision):
+                return False
+            await self.db(assistant.set_mode, tid, 'human', self.now())
+        ticket = tickets.by_id(self.conn, tid)
+        await self.refresh_ticket(ticket)
+        owner = self.cfg.get('bug_admin')
+        if owner:
+            link = self.topic_link(ticket)
+            who = esc(self.buyer_label(ticket['user_id']))
+            ping = '🔴 <a href="%s">Тикет №%d</a> (%s): %s\nЧерновик готов в теме.' % (
+                link, tid, who, esc(reason[:180])) if link else '🔴 Тикет №%d (%s): %s' % (tid, who, esc(reason[:180]))
+            await self.send_out('draft-ping:%d:%d' % (tid, revision), 'text',
+                                {'chat': owner, 'text': ping, 'owner_private': True, 'html': True})
+        return True
+
+    async def admin_probe_buyer(self, ticket):
+        rows = await self.db(store.isp_profiles_for_user, ticket['user_id'], self.now())
+        if not rows:
+            manual = self.conn.execute("SELECT id, label, status, ends_at FROM proxies WHERE user_id=? AND status!='closed'",
+                                       (ticket['user_id'],)).fetchall()
+            if manual:
+                return '🔎 В isp_stock нет записей, но в «Моих прокси» есть ручные подключения: ' + ', '.join(
+                    '№%d (%s)' % (r['id'], esc(r['label'])) for r in manual[:5])
+            return '🔎 Активных прокси у этого покупателя не найдено.'
+        try:
+            res = await asyncio.wait_for(isp_probe.diagnose([tuple(row)[:8] for row in rows]), 25)
+        except Exception as err:
+            return '🔎 Проверка прокси не удалась: ' + esc(type(err).__name__)
+        lines = ['🔎 <b>Результат проверки прокси:</b>']
+        for a in res:
+            lines.append('• %s: <b>%s</b> (ipinfo=%s, ip2location=%s, %s мс)' % (
+                esc(str(a.get('ordered'))), esc(str(a.get('status'))), esc(str(a.get('ipinfo'))),
+                esc(str(a.get('ip2location'))), esc(str(a.get('ms')))))
+        return '\n'.join(lines)
+
+    async def buyer_self_probe(self, user_id):
+        rows = await self.db(store.isp_profiles_for_user, user_id, self.now())
+        if not rows:
+            return '🌐 <b>Проверка прокси</b>\n\nАктивных автоматических ISP-прокси в кабинете не найдено. Если покупал прокси раньше или напрямую — напиши сюда, проверим вручную.'
+        try:
+            res = await asyncio.wait_for(isp_probe.diagnose([tuple(row)[:8] for row in rows]), 25)
+        except Exception:
+            return '🌐 Не удалось завершить проверку прямо сейчас. Попробуй через минуту или напиши в этот чат.'
+        lines = ['🌐 <b>Проверка твоих прокси</b>\n']
+        any_bad = False
+        for a in res:
+            st = a.get('status')
+            if st == 'ok':
+                lines.append('✅ <b>%s</b> — работает (%s мс, ipinfo: %s, ip2location: %s)' % (
+                    esc(str(a.get('ordered'))), esc(str(a.get('ms'))), esc(str(a.get('ipinfo') or '—')), esc(str(a.get('ip2location') or '—'))))
+            else:
+                any_bad = True
+                lines.append('⚠️ <b>%s</b> — статус: %s' % (esc(str(a.get('ordered'))), esc(str(st))))
+        if any_bad:
+            lines.append('\nВидим проблему на стороне прокси — напиши в этот чат, специалист подключится для замены или починки.')
+        else:
+            lines.append('\nПрокси исправен. Если Pocket Windows не подключается, скачай JSON-файл заново в «Мои прокси» и переимпортируй профиль.')
+        return '\n'.join(lines)
+
+    async def admin_resend_proxy_files(self, ticket):
+        rows = await self.db(store.isp_profiles_for_user, ticket['user_id'], self.now())
+        sent = 0
+        for row in rows[:3]:
+            for proto in ('http', 'socks5'):
+                try:
+                    await self.bot.send_document(ticket['user_id'], self.isp_file(row, proto))
+                    sent += 1
+                except Exception:
+                    log.warning('resend proxy file failed for ticket %d', ticket['id'])
+        return sent
+
     async def proxy_check(self, tid, user_id, scoped):
-        """On a proxy complaint the shop checks the buyer's own addresses itself, at most every 5 minutes per ticket."""
+        """On a proxy/connection complaint check the buyer's addresses automatically (5 min TTL)."""
         key = 'assistant-probe:%d' % tid
         saved = json.loads(tickets.kv_get(self.conn, key) or '{}')
         if saved and self.now() - saved['checked_at'] < assistant.PROXY_CHECK_TTL:
             return saved
         buyer = [item for item in scoped.get('messages', []) if item['role'] == 'user']
-        if not buyer or not assistant.PROXY_COMPLAINT.search(buyer[-1]['text']):
+        report_text = ' '.join(r.get('what', '') for r in scoped.get('reports', []))
+        probe_text = (buyer[-1]['text'] if buyer else '') + ' ' + report_text
+        if not assistant.PROXY_COMPLAINT.search(probe_text):
             return None
         order = scoped.get('support_order') or {}
         rows = await self.db(store.isp_profiles_for_order, order['id'], user_id, self.now()) if order.get('sku') == youproxy.SKU else []

@@ -5,16 +5,42 @@ from pathlib import Path
 
 MODELS = {'gpt-6.1-terra', 'gpt-6.2-sol'}
 UPSTREAM = 'https://chatgpt.com/backend-api/codex/responses'
+ALLOWED_TOOLS = {
+    'check_my_proxies',
+    'get_my_orders_and_terms',
+    'inspect_report',
+    'search_kb',
+    'web_search',
+    'escalate_with_draft',
+}
+
+
+TOP_KEYS = {'model', 'stream', 'instructions', 'input', 'tools', 'tool_choice', 'reasoning', 'store'}
 
 
 def prepare_request(body):
-    if not isinstance(body, dict) or body.get('model') not in MODELS or body.get('stream') is not True or body.get('tools'):
-        raise ValueError('only tool-free streaming support models are allowed')
-    body = dict(body, store=False, reasoning={'effort': 'medium'})
-    body.setdefault('instructions', 'Answer the support request.')
-    for field in ('temperature', 'top_p', 'max_output_tokens', 'max_tokens', 'frequency_penalty', 'presence_penalty', 'tools', 'tool_choice', 'parallel_tool_calls'):
-        body.pop(field, None)
-    return body
+    if not isinstance(body, dict) or body.get('model') not in MODELS or body.get('stream') is not True:
+        raise ValueError('only streaming support models are allowed')
+    raw_tools = body.get('tools')
+    checked_tools = None
+    if raw_tools:
+        if not isinstance(raw_tools, list) or len(raw_tools) > len(ALLOWED_TOOLS):
+            raise ValueError('invalid tools list')
+        checked_tools, seen = [], set()
+        for item in raw_tools:
+            name = item.get('name') if isinstance(item, dict) else None
+            if not isinstance(item, dict) or item.get('type') != 'function' or name not in ALLOWED_TOOLS or name in seen:
+                raise ValueError('disallowed tool requested')
+            seen.add(name)
+            checked_tools.append(item)
+    clean = {k: body[k] for k in ('model', 'stream', 'instructions', 'input') if k in body}
+    clean['store'] = False
+    clean['reasoning'] = {'effort': 'medium'}
+    clean.setdefault('instructions', 'Answer the support request.')
+    if checked_tools:
+        clean['tools'] = checked_tools
+        clean['tool_choice'] = 'auto'
+    return clean
 
 
 def make_app(key):
@@ -34,13 +60,13 @@ def make_app(key):
         except (ValueError, TypeError, json.JSONDecodeError):
             return web.Response(status=400)
         async with slots:
+            stream = None
             try:
-                # The installed resolver serializes OAuth rotation with the owner's existing lock; no token copy or independent refresh chain.
                 cred = await asyncio.to_thread(resolve_codex_runtime_credentials)
                 token = cred['api_key']
                 headers = codex_cloudflare_headers(token)
                 headers.update({'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=140, connect=20), trust_env=True) as session:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=130, connect=20), trust_env=True) as session:
                     async with session.post(UPSTREAM, json=body, headers=headers, allow_redirects=False) as response:
                         if response.status != 200:
                             print('support upstream HTTP %d' % response.status, flush=True)
@@ -53,6 +79,13 @@ def make_app(key):
                         return stream
             except Exception as error:
                 print('support broker failed: ' + type(error).__name__, flush=True)
+                if stream is not None and stream.prepared:
+                    try:
+                        await stream.write(b'data: {"type":"error","error":"upstream_failed"}\n\n')
+                        await stream.write_eof()
+                    except Exception:
+                        pass
+                    return stream
                 return web.Response(status=502, text='model unavailable')
 
     app = web.Application(client_max_size=2 * 1024 * 1024)

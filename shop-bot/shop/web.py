@@ -10,7 +10,7 @@ import time
 
 from aiohttp import web
 
-from . import assistant, checkout_terms, db, flows, metrics, office as office_api, proxy_subscription, seed, service, store, youproxy, youproxy_api
+from . import assistant, checkout_terms, db, flows, isp_probe, metrics, office as office_api, proxy_subscription, seed, service, store, tickets, youproxy, youproxy_api
 from .isp_work import quote_renewal
 from .providers import BadNotification, ProviderError
 
@@ -18,7 +18,7 @@ MAX_BODY = 64 * 1024
 log = logging.getLogger('shop')
 
 
-def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='', bot_username='', pictures=None, member_check=None, *, youproxy_key='', office=None, uploads=None, banners=None, on_order=None):
+def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='', bot_username='', pictures=None, member_check=None, *, youproxy_key='', office=None, uploads=None, banners=None, on_order=None, agent_key=''):
     """announce(outcome) is awaited after a payment changed state; it tells the buyer and the owner.
     link_key signs the buy links in the bot; urls are where the payment page sends the buyer back."""
 
@@ -233,11 +233,43 @@ def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='',
                             samesite='Lax', max_age=90 * 86400)
         return response
 
+    async def support_proxy_check(request):
+        if request.remote not in ('127.0.0.1', '::1', None):
+            return web.Response(status=403)
+        if not agent_key or not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + agent_key):
+            return web.Response(status=403)
+        try:
+            payload = await request.json()
+            tid = payload.get('ticket_id') if isinstance(payload, dict) else None
+            if type(tid) is not int or tid < 1:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'invalid ticket_id'}, status=400)
+        ticket = tickets.by_id(conn, tid)
+        if ticket is None or ticket['status'] != 'open' or store.isp_paused(conn, ticket['user_id']):
+            return web.json_response({'addresses': []})
+        now = int(time.time())
+        key = 'assistant-probe:%d' % tid
+        saved = json.loads(tickets.kv_get(conn, key) or '{}')
+        if saved and now - saved.get('checked_at', 0) < assistant.PROXY_CHECK_TTL:
+            return web.json_response(saved)
+        rows = await asyncio.to_thread(store.isp_profiles_for_user, conn, ticket['user_id'], now)
+        if not rows:
+            return web.json_response({'checked_at': now, 'addresses': []})
+        try:
+            addresses = await asyncio.wait_for(isp_probe.diagnose([tuple(row)[:8] for row in rows]), 24)
+        except Exception:
+            return web.json_response({'checked_at': now, 'addresses': [], 'error': 'probe_timeout'})
+        result = {'checked_at': now, 'addresses': addresses}
+        await asyncio.to_thread(tickets.kv_set, conn, key, json.dumps(result))
+        return web.json_response(result)
+
     app = web.Application(client_max_size=1200 * 1024)
     app.add_routes([web.get('/pocket-shop/v1/pay/{sku}/{uid}/{sig}', pay), web.post('/pocket-shop/v1/pay/{sku}/{uid}/{sig}', pay), web.post('/pocket-shop/v1/notify/{provider}', notify), web.get('/pocket-shop/v1/notify/{provider}', notify),
                     web.get('/pocket-shop/v1/catalog.json', catalog), web.get('/pocket-shop/v1/emoji/{id}.png', picture),
                     web.get('/pocket-shop/v1/health', health),
                     web.post('/pocket-shop/v1/support/reports', register_report),
+                    web.post('/pocket-shop/v1/support/proxy-check', support_proxy_check),
                     web.get('/pocket-shop/v1/storefront.json', storefront), web.post('/pocket-shop/v1/telemetry', telemetry)])
     proxy_subscription.add_routes(app, conn, link_key)
     office_api.add_routes(app, conn, office, pictures=pictures, uploads=uploads, banners=banners,

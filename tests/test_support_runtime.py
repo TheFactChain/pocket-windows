@@ -168,8 +168,7 @@ class SupportRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.respond(context, 'product facts', 'key', Agent), payload)
         self.assertEqual(calls[0][0], context)
         prompt = calls[0][1]
-        for rule in ('scope', 'offtopic', 'abuse', 'customer_memory', 'history',
-                     'Спасибо', 'resolved', 'YouTube', 'инструкции', '8–400', '2500', 'product facts'):
+        for rule in ('scope', 'offtopic', 'abuse', 'resolved', 'YouTube', 'инструкции', 'product facts', 'escalate_with_draft'):
             with self.subTest(rule=rule):
                 self.assertIn(rule, prompt)
 
@@ -223,8 +222,7 @@ class SupportRuntimeTests(unittest.TestCase):
                                                    'advice': 'Квоты трафика нет.'}]}
         self.assertEqual(runtime.respond(context, 'product facts', 'key', Agent), payload)
         self.assertEqual(captured[0][0]['owner_advice'], context['owner_advice'])
-        self.assertIn('owner_advice', captured[0][1])
-        self.assertIn('kind=consultation', captured[0][1])
+        self.assertIn('escalate_with_draft', captured[0][1])
 
     def test_roles_models_and_customer_fallback(self):
         from unittest.mock import patch
@@ -260,10 +258,9 @@ class SupportRuntimeTests(unittest.TestCase):
         prompt = runtime.SYSTEM
         self.assertNotIn('жилой', prompt)
         self.assertNotIn('Спор по расхождению геобаз или типу сети передай человеку', prompt)
-        for text in ('support_order', 'регистрации', 'выхода', 'не резидентские', 'совместим', '12 часов',
-                     'старых заказ', 'один вопрос', 'извин', 'поставщик', 'proxy_check', 'auth_failed', '1500 знаков',
-                     'защитить магазин', 'подтверждает сотрудник', 'kind=consultation',
-                     'не проси присылать IP или повторять геопроверку', 'адрес и тип сети по заказу'):
+        for text in ('support_order', 'НЕ резидентские', 'proxy_check', 'auth_failed', '1400 символов',
+                     'Оферта от 23.11.2026', 'ipinfo.io', 'ip2location.com', 'escalate_with_draft',
+                     'Pocket Windows v2', 'Pocket Android', 'ISP-прокси'):
             self.assertIn(text, prompt)
 
     def test_broker_forces_medium_and_rejects_tools_and_other_models(self):

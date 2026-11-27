@@ -11,6 +11,7 @@ PREFIX = 'support-media-job:'
 MAX_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_BYTES = 180 * 1024
 IMAGE_MIMES = {'image/jpeg', 'image/png', 'image/webp'}
+ZIP_MIMES = {'application/zip', 'application/x-zip-compressed', 'application/octet-stream'}
 AUDIO_MIMES = {'audio/ogg', 'application/ogg', 'audio/opus', 'audio/mpeg', 'audio/mp3',
                'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/wav', 'audio/x-wav', 'audio/webm'}
 PENDING_SQL = "EXISTS (SELECT 1 FROM kv media_job WHERE media_job.key LIKE 'support-media-job:%' AND json_extract(media_job.value,'$.ticket_id')=t.id AND json_extract(media_job.value,'$.status') IN ('pending','ready'))"
@@ -38,7 +39,7 @@ def _descriptor(value):
     if not isinstance(value, dict) or set(value) - {'kind', 'file_id', 'mime', 'size', 'duration'}:
         raise ValueError('invalid media descriptor')
     kind = value.get('kind')
-    allowed = IMAGE_MIMES if kind == 'image' else AUDIO_MIMES if kind == 'audio' else ()
+    allowed = IMAGE_MIMES if kind == 'image' else AUDIO_MIMES if kind == 'audio' else ZIP_MIMES if kind == 'zip' else ()
     if not isinstance(value.get('mime'), str) or value['mime'] not in allowed or not isinstance(value.get('file_id'), str) or not 1 <= len(value['file_id']) <= 300:
         raise ValueError('unsupported media descriptor')
     size, duration = value.get('size', 0), value.get('duration', 0)
@@ -147,6 +148,8 @@ def validate_result(result):
         result = {'kind': 'audio', 'text': redact(result['text']).strip()}
         if not 1 <= len(result['text']) <= 6000:
             raise ValueError('invalid audio result')
+    elif result.get('kind') == 'zip' and set(result) == {'kind', 'text'} and isinstance(result['text'], str) and 1 <= len(result['text'].strip()) <= 6000:
+        result = {'kind': 'zip', 'text': redact(result['text']).strip()}
     else:
         raise ValueError('invalid media result')
     return result
@@ -177,7 +180,12 @@ def finish(conn, key, now):
         if job is None or job['status'] != 'ready':
             return False
         if job['owner_request'] is None:
-            body = 'Голосовое сообщение: ' + job['result']['text'] if job['result']['kind'] == 'audio' else 'Изображение покупателя приложено к обращению.'
+            if job['result']['kind'] == 'audio':
+                body = 'Голосовое сообщение: ' + job['result']['text']
+            elif job['result']['kind'] == 'zip':
+                body = 'ZIP-отчёт загружен: ' + job['result']['text']
+            else:
+                body = 'Изображение покупателя приложено к обращению.'
             _update_customer(conn, job, job['caption'] + ('\n' if job['caption'] else '') + body, now)
         job.update(status='done', lease_until=0)
         _write(conn, key, job)

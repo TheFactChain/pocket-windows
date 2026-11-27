@@ -142,7 +142,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
         if not self.is_admin(call.from_user.id) and (not message or message.chat.type != 'private'):
             return await call.answer('Недоступно.', show_alert=True)
         if (not self.is_admin(call.from_user.id)
-                and call.data not in ('sup', 'sup:home', 'info', 'orders', 'orders:home', 'pxs', 'terms:yes', 'terms:no', 'terms:show')
+                and call.data not in ('sup', 'sup:home', 'sup:order', 'sup:proxy', 'sup:pocket', 'info', 'orders', 'orders:home', 'pxs', 'terms:yes', 'terms:no', 'terms:show')
                 and not (call.data or '').startswith(('ans:', 'paid:', 'pay:', 'px:', 'pxs:'))
                 and not await self.allow_shop(call)):
             return
@@ -207,7 +207,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             return 'section:' + data[4:32], '', ''
         if data.startswith('p:'):
             return 'product:' + data.split(':')[1], '', ''
-        if data in ('home', 'cat', 'prof', 'sup', 'sup:home', 'orders', 'orders:home', 'pxs', 'info', 'promo', 'ref'):
+        if data in ('home', 'cat', 'prof', 'bal', 'partner', 'sup', 'sup:home', 'orders', 'orders:home', 'pxs', 'info', 'promo', 'ref'):
             return data.split(':')[0], '', ''
         if data.startswith(('qn:', 'qty:', 'qc:')):
             return ('quantity-up' if label == '+' else 'quantity-down' if label in ('-', '−') else 'quantity'), '', ''
@@ -318,7 +318,8 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
         if not value:
             return ''
         if value.isdigit():
-            symbol = next((pair[1] for pair in emoji.UI_ICONS.values() if pair[0] == value), '⭐️')
+            symbol = (next((pair[1] for pair in emoji.UI_ICONS.values() if pair[0] == value), None)
+                      or next((b['emoji'] for b in emoji.BRAND_ICONS if b['id'] == value and b['emoji']), '⭐️'))
             return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (value, esc(symbol))
         return emoji.dress(esc(value))
 
@@ -471,7 +472,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
                                 ident = document_ids[original.url]
                             elif callback.startswith(('b:', 'bn:', 'bb:', 'bbn:', 'bc:', 'bcn:', 'ib:')):
                                 ident = 'buy'
-                            elif label.endswith('Назад'):
+                            elif label.endswith(('Назад', 'Категория', 'Каталог')):
                                 ident = 'back'
                             elif callback == 'ref':
                                 ident = 'referral'
@@ -504,7 +505,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             for row in markup.inline_keyboard:
                 rows.append([
                     button.model_copy(update={'callback_data': back_callback, 'url': None})
-                    if button.text.strip().endswith('Назад') and button.callback_data else button
+                    if button.text.strip().endswith(('Назад', 'Категория', 'Каталог')) and button.callback_data else button
                     for button in row
                 ])
             markup = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -788,12 +789,24 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
                                 self.cfg['overdue_minutes'], order['id'], self.team_mentions(ticket)), self.card_buttons(order),
                                 subject='Заказ ' + order['id'], reply_to=order['card_msg'])
                             self.reminded.add(order['id'])
+                    for order in await asyncio.to_thread(store.abandoned_pending, self.conn, now):
+                        if store.isp_paused(self.conn, order['user_id']):
+                            continue
+                        markup = kb([('Открыть товар', 'p:%s:' % order['sku'], 'primary', '🛍')]).model_dump_json(exclude_none=True)
+                        await self.db(outbox.add, 'nudge-pay:' + order['id'], 'broadcast',
+                                      {'chat': order['user_id'], 'text': texts.abandoned_order(order), 'markup': markup}, now)
+                    for sku in await asyncio.to_thread(store.waitlist_skus, self.conn):
+                        def _drain(c, s=sku, t=now):
+                            with db.tx(c):
+                                return inventory.notify_waitlist(c, s, t)
+                        await asyncio.to_thread(_drain, self.conn)
             except Exception:
                 log.exception('background')
 
     async def tell_bonuses(self):
         for row in await self.db(store.unnotified_bonuses):
-            await self.tell(row['user_id'], texts.bonus_earned(row['delta_kop']), key='bonus:%d' % row['id'])
+            msg = texts.cashback_earned(row['delta_kop']) if row['kind'] == 'cashback' else texts.bonus_earned(row['delta_kop'])
+            await self.tell(row['user_id'], msg, key='bonus:%d' % row['id'])
             await self.db(store.mark_notified, row['id'])
 
     async def backup_if_due(self, now):
@@ -832,11 +845,17 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
         r.message.register(self.on_inbox_command, Command('inbox'), private)
         r.message.register(self.on_old_button, F.text.in_(OLD_BUTTONS), private)
         r.callback_query.register(self.on_catalog, F.data == 'cat')
+        r.callback_query.register(self.on_ask_other, F.data == 'ask-other')
         r.callback_query.register(self.on_home, F.data.in_({'home', 'proxy-news'}))
         r.callback_query.register(self.on_support, F.data.in_({'sup', 'sup:home'}))
+        r.callback_query.register(self.on_support_quick, F.data.in_({'sup:order', 'sup:proxy', 'sup:pocket'}))
         r.callback_query.register(self.on_orders, F.data.in_({'orders', 'orders:home'}))
         r.callback_query.register(self.on_info, F.data == 'info')
         r.callback_query.register(self.on_profile, F.data == 'prof')
+        r.callback_query.register(self.on_balance, F.data == 'bal')
+        r.callback_query.register(self.on_partner, F.data == 'partner')
+        r.callback_query.register(self.on_partner_apply, F.data == 'partner:apply')
+        r.callback_query.register(self.on_waitlist, F.data.startswith('wl:'))
         r.callback_query.register(self.on_receipt_settings, F.data == 'receipt-email')
         r.callback_query.register(self.on_checkout_open, F.data.startswith('rco:'))
         r.callback_query.register(self.on_receipt_edit, F.data.startswith('rem:'))
@@ -861,6 +880,8 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
                                 ('pay:', self.on_pay), ('paid:', self.on_paid), ('a:', self.on_admin_action), ('tk:', self.on_ticket_action),
                                 ('ow:', self.on_owner_button), ('sh:', self.on_shop_button), ('px:', self.on_proxy)):
             r.callback_query.register(handler, F.data.startswith(prefix))
+        r.message.register(self.on_topic_service_message, F.chat.id == self.cfg['support_chat'],
+                           F.forum_topic_edited | F.forum_topic_closed | F.forum_topic_reopened)
         r.message.register(self.on_owner_reply, F.chat.id == self.cfg['support_chat'])
         r.message.register(self.on_private_message, private)
 
@@ -1079,15 +1100,13 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
     async def show_home(self, target):
         name = (target.from_user.first_name if getattr(target.from_user, 'first_name', None) else target.from_user.full_name)
         isp = store.product(self.conn, youproxy.SKU)
-        proxy_link = []
         premium = bool(isp and isp['active'] and self.cfg.get('youproxy_api_key'))
-        if isp and isp['active']:
-            price = 'от ' + rub(youproxy.WEEK_PRICE_KOP) if premium else rub(isp['price_kop'])
-            proxy_link = [('ISP-прокси %s' % price, 'p:proxy-isp:home', 'primary', '🌐')]
-        await self.show_screen(target, 'home', texts.home(name, price if premium else ''), kb(
-            proxy_link, [('Каталог', 'cat', None, '🛍')],
-            [('Профиль', 'prof', None, '👤'), ('Поддержка', 'sup:home', None, '💬')],
-            [('Правила магазина', 'info', None, 'ℹ️')]), flow_key='home')
+        price = 'от ' + rub(youproxy.WEEK_PRICE_KOP) if premium else ''
+        await self.show_screen(target, 'home', texts.home(name, price), kb(
+            [('Каталог товаров', 'cat', 'primary', '🛍')],
+            [('Профиль', 'prof', None, '👤'), ('Баланс', 'bal', None, '💰')],
+            [('Информация', 'info', None, 'ℹ️'), ('Поддержка', 'sup:home', None, '💬')],
+            [('Стать партнёром', 'partner', None, '🤝')]), flow_key='home')
 
     async def on_home(self, call: CallbackQuery):
         await self.show_home(call)
@@ -1112,7 +1131,46 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             if len(row) == 2 or info is sections[-1]:
                 rows.append(row)
                 row = []
-        await self.show_screen(target, 'catalog', texts.catalog_text(), kb(*rows, [('Главное меню', 'home', None, '⬅️')]), flow_key='catalog')
+        await self.show_screen(target, 'catalog', texts.catalog_text(),
+                               kb(*rows, [('Другой тариф под заказ', 'ask-other', None, '➕')], [('Главное меню', 'home', None, '⬅️')]),
+                               flow_key='catalog')
+
+    async def on_ask_other(self, call: CallbackQuery):
+        self.expect(call.from_user.id, 'question', 'Запрос из каталога: другая подписка на нейросеть')
+        await self.show_screen(call, 'support', texts.ask_other(), kb([('Назад', 'cat', None, '⬅️')]))
+
+    async def on_balance(self, call: CallbackQuery):
+        uid = call.from_user.id
+        bal = await self.db(store.balance, uid)
+        history = await self.db(store.ledger_recent, uid, 5)
+        await self.show_screen(call, 'profile', texts.balance_text(bal, history), kb(
+            [('Потратить в каталоге', 'cat', 'primary', '🛍')],
+            [('Реферальная программа', 'ref', None, '⭐️'), ('Стать партнёром', 'partner', None, '🤝')],
+            [('Меню', 'home', None, '🏠')]))
+
+    async def on_partner(self, call: CallbackQuery):
+        await self.show_screen(call, 'referral', texts.partner_text(), kb(
+            [('Подать заявку', 'partner:apply', 'primary', '✍️')],
+            [('Моя реферальная ссылка', 'ref', None, '🔗')],
+            [('Меню', 'home', None, '🏠')]))
+
+    async def on_partner_apply(self, call: CallbackQuery):
+        self.expect(call.from_user.id, 'question', 'Заявка в партнёры FactChain Store')
+        await self.show_screen(call, 'support', texts.partner_apply_prompt(), kb([('Назад', 'partner', None, '⬅️')]))
+
+    async def on_waitlist(self, call: CallbackQuery):
+        sku = call.data.split(':', 1)[1]
+        item = store.product(self.conn, sku)
+        sec = self.conn.execute('SELECT active FROM sections WHERE key=?', (item['section'],)).fetchone() if item else None
+        if not item or not item['active'] or item['section'] == store.HIDDEN or (sec is not None and not sec['active']):
+            return await call.answer('Товар недоступен.', show_alert=True)
+        stock = await self.db(inventory.info, sku, self.now())
+        if stock['mode'] != 'tracked' or (stock['available'] or 0) > 0:
+            return await self.show_product(call, sku, '')
+        added = await self.db(store.waitlist_add, sku, call.from_user.id, self.now())
+        if not added:
+            return await call.answer('Ты уже в списке ожидания.')
+        await self.show_product(call, sku, '')
 
     async def on_profile(self, call: CallbackQuery):
         user = call.from_user
@@ -1249,8 +1307,45 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             return
         await self.show_home(message)
 
+    def support_markup(self):
+        return kb(
+            [('📦 Где мой заказ?', 'sup:order'), ('🌐 Проблема с прокси', 'sup:proxy')],
+            [('💻 Не запускается Pocket', 'sup:pocket')],
+            [('Назад', 'home', None, '⬅️')],
+        )
+
     async def on_support(self, call: CallbackQuery):
-        await self.show_screen(call, 'support', self.support_screen(call.from_user.id), kb([('Назад', 'home', None, '⬅️')]), flow_key='support')
+        await self.show_screen(call, 'support', self.support_screen(call.from_user.id), self.support_markup(), flow_key='support')
+
+    async def on_support_quick(self, call: CallbackQuery):
+        uid, now = call.from_user.id, self.now()
+        action = call.data.split(':', 1)[1]
+        if action == 'order':
+            rows = store.user_orders(self.conn, uid, 3)
+            if not rows:
+                text = '📦 <b>Мои заказы</b>\n\nУ тебя пока нет заказов. Если вопрос по покупке вне бота — напиши дату и товар прямо в этот чат.'
+            else:
+                lines = ['📦 <b>Последние заказы</b>']
+                for o in rows:
+                    q = self.conn.execute('SELECT state, needs_review FROM isp_requests WHERE order_id=?', (o['id'],)).fetchone()
+                    extra = ' (прокси сейчас оформляются, обычно 2–5 мин)' if q and q['state'] == 'started' else ''
+                    lines.append('• <b>%s</b> — %s (%s)%s' % (o['id'], esc(o['title']), texts.status_word(o['status']), extra))
+                lines.append('\nЕсли что-то пошло не так — напиши номер заказа прямо в этот чат.')
+                text = '\n'.join(lines)
+            return await self.show_screen(call, 'support', text, kb([('Мои заказы', 'orders'), ('Мои прокси', 'pxs')], [('Назад', 'sup', None, '⬅️')]))
+        if action == 'proxy':
+            await call.answer('Проверяю активные прокси...')
+            note = await self.buyer_self_probe(uid)
+            return await self.show_screen(call, 'support', note, kb([('Мои прокси', 'pxs', 'primary', '🔒')], [('Назад', 'sup', None, '⬅️')]))
+        text = (
+            '💻 <b>Если не запускается Pocket</b>\n\n'
+            '• <b>Завис экран TianoCore:</b> выключи Windows, в Настройках выбери <b>1 процессор</b> и запусти снова.\n'
+            '• <b>CONNECTION_FAILED:</b> проверь прокси кнопкой «Проблема с прокси» и заново импортируй JSON-файл из «Мои прокси».\n'
+            '• <b>Синий экран 0x5A (CRITICAL_SERVICE_FAILED):</b> не выбирай «Сбросить компьютер» — напиши сюда, поможем безопасно сохранить файлы.\n'
+            '• <b>Отчёт из лаунчера:</b> раздел «Поддержка» → синяя кнопка «Отправить» (или пришли сохранённый ZIP-архив прямо сюда файлом).\n\n'
+            'Если не помогло — опиши проблему или пришли скриншот в этот чат.'
+        )
+        await self.show_screen(call, 'support', text, kb([('🌐 Проблема с прокси', 'sup:proxy')], [('Назад', 'sup', None, '⬅️')]))
 
     async def on_catalog(self, call: CallbackQuery):
         await self.show_catalog(call)
@@ -1273,7 +1368,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             return await self.show_product(call, info['items'][0]['sku'], '')
         rows = []
         for item in info['items']:
-            label = ('Ссылка Google AI - Plus / 400 GB Google One | 6 мес' if item['sku'] == store.GOOGLE_AI_PLUS_SKU
+            label = ('Google AI Plus (6 мес), %s' % rub(item['price_kop']) if item['sku'] == store.GOOGLE_AI_PLUS_SKU
                      else '%s, %s' % (item['title'], rub(item['price_kop'])))
             rows.append([(label, 'p:%s:' % item['sku'], None, item['logo'] or item['emoji'])])
         await self.show_screen(call, key, texts.section(info), kb(*rows, [('Назад', 'cat', None, '⬅️')]), flow_key='section')
@@ -1300,10 +1395,17 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
         pending_id, _ = store.checkout_receipt(self.conn, user, sku, source, now, qty) if self.providers else (None, None)
         stock = await self.db(inventory.info, sku, now)
         available = stock['available']
+        shown_available = None if sku == store.GOOGLE_AI_PLUS_SKU else available
+        bought_month = store.monthly_sales(self.conn, sku, now)
+        back = self.back_target(item)
+        back_label = 'Категория' if back.startswith('sec:') else 'Каталог'
+        nav_row = [(back_label, back, None, '⬅️'), ('Меню', 'home', None, '🏠')]
         if available is not None and available <= 0 and not pending_id:
             await self.track_view(target.from_user.id, 'empty_view', sku)
-            return await self.show_screen(target, item['section'], texts.product(item) + '\n\n📦 <b>Нет в наличии</b>',
-                                          kb([('Назад', self.back_target(item), None, '⬅️')]), flow_key='product')
+            waiting = store.waitlist_has(self.conn, sku, user)
+            wait_btn = ('Напишем при поступлении', 'wl:' + sku, None, '✅') if waiting else ('Сообщить о поступлении', 'wl:' + sku, 'primary', '🔔')
+            card = texts.product(item, bought_month=bought_month, available=0, waiting=waiting, sold_out=True)
+            return await self.show_screen(target, item['section'], card, kb([wait_btn], nav_row), flow_key='product')
         maximum = min(store.MAX_QTY, available) if available is not None else store.MAX_QTY
         if not pending_id:
             qty = min(qty, maximum)
@@ -1318,11 +1420,13 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             buy = ('Оплатить бонусами', callback, 'success', '⭐️')
         else:
             buy = self.buy_button('Оплатить %s' % rub(to_pay), sku, user, source, qty)
-        card = texts.product(item, quote['bonus'], quote['code'], quote['discount'], total=quote['total'], qty=qty)
-        if available is not None and available > 0 and sku != store.GOOGLE_AI_PLUS_SKU:
-            card += '\n\n📦 В наличии <b>%d шт.</b>' % available
+        shown_in_stock = None if (pending_id and (available or 0) <= 0) else shown_available
+        card = texts.product(item, quote['bonus'], quote['code'], quote['discount'],
+                             total=quote['total'], qty=qty, bought_month=bought_month, available=shown_in_stock, sold_out=False)
         receipt_text, receipt_row = self.receipt_options(user, sku, source, qty) if to_pay else ('', [])
-        await self.show_screen(target, item['section'], card + receipt_text, kb(selector, [buy], receipt_row, [('Назад', self.back_target(item), None, '⬅️')]), flow_key='product')
+        await self.show_screen(target, item['section'], card + receipt_text,
+                               kb(selector, [buy], receipt_row, nav_row),
+                               flow_key='product')
 
     async def on_bonus_buy(self, call: CallbackQuery):
         """The whole price is covered by bonuses: the order is paid at once and goes on like any paid order."""
@@ -1550,8 +1654,10 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
         ticket = tickets.current(self.conn, order['user_id'])
         if action == 'done' and ticket is not None and not self.conn.execute(
                 'SELECT 1 FROM orders WHERE user_id=? AND status IN (?,?,?)', (order['user_id'], store.PAID, store.TAKEN, store.REVIEW)).fetchone():
-            technical = self.conn.execute('SELECT 1 FROM support_reports WHERE ticket_id=?', (ticket['id'],)).fetchone()
-            if technical is None:
+            has_dialog = self.conn.execute(
+                "SELECT 1 FROM support_reports WHERE ticket_id=? UNION SELECT 1 FROM support_messages WHERE ticket_id=? AND role='user' LIMIT 1",
+                (ticket['id'], ticket['id'])).fetchone()
+            if has_dialog is None:
                 await self.close_ticket(ticket['id'], notify=False)
             else:
                 await self.refresh_ticket(ticket)
@@ -1583,7 +1689,7 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
             total = self.conn.execute("SELECT COUNT(*), COALESCE(SUM(amount_kop),0) FROM orders WHERE status IN ('paid','taken','delivered')").fetchone()
             queue = outbox.counts(self.conn)
             last = int(tickets.kv_get(self.conn, 'last_backup') or 0)
-            bonus = self.conn.execute("SELECT COALESCE(SUM(CASE WHEN kind IN ('bonus','cancel') THEN delta_kop END),0), "
+            bonus = self.conn.execute("SELECT COALESCE(SUM(CASE WHEN kind IN ('bonus','cancel','cashback','cashback-cancel') THEN delta_kop END),0), "
                                       "COALESCE(-SUM(CASE WHEN kind IN ('spend','unspend') THEN delta_kop END),0) FROM ledger").fetchone()
             return await message.answer('Оплачено заказов: %d на %s.\nБонусов начислено: %s, оплачено бонусами: %s.\nТем в группе: %d из %d.\n'
                                         'Очередь отправки: %d, не доставлено: %d.\nКопия базы: %s.'
