@@ -377,6 +377,14 @@ def add_routes(app, conn, cfg, *, pictures=None, uploads=None, banners=None, on_
             icons = [{'id': iid, 'label': char, 'emoji': symbol, 'url': '/pocket-shop/v1/emoji/%s.png' % iid
                       if pictures and (pictures / (iid + '.png')).is_file() else ''}
                      for symbol, (iid, char) in emoji.UI_ICONS.items()]
+            seen_icons = {item['id'] for item in icons}
+            for brand in emoji.BRAND_ICONS:
+                iid = brand['id']
+                if iid not in seen_icons:
+                    seen_icons.add(iid)
+                    icons.append({'id': iid, 'label': brand.get('label', ''), 'emoji': brand.get('emoji', ''),
+                                  'url': '/pocket-shop/v1/emoji/%s.png' % iid
+                                  if pictures and (pictures / (iid + '.png')).is_file() else ''})
             banners_list = [{'id': path.name, 'url': '/pocket-shop/v1/banner/' + path.name, 'label': path.stem}
                             for path in sorted(banners.iterdir()) if path.is_file() and BANNER.fullmatch(path.name)] \
                 if banners and banners.is_dir() else []

@@ -18,9 +18,9 @@ CONTACT = 'https://t.me/benbadben'
 FAQ = (
     ('Как оплатить?', 'Открой заказ в Telegram. Бот покажет подключённый платёжный сервис или реквизиты СБП для этого заказа. '
                       'После оплаты формируется электронный чек НПД.'),
-    ('Как быстро выполняется заказ?', 'Прокси выдаются автоматически: обычно от нескольких секунд до 5 минут, при технических работах '
-                                      'или ручной проверке до 24 часов. Настройки появятся в разделе «Мои прокси». Для остальных услуг '
-                                      'срок указан в карточке услуги. Если нужны данные от тебя, спросим в чате бота.'),
+    ('Как быстро выполняется заказ?', 'ISP-прокси выдаются автоматически: обычно от нескольких секунд до 5 минут, при технических работах '
+                                      'или ручной проверке до 24 часов. Настройки появятся в разделе «Мои прокси». Все остальные товары и услуги '
+                                      'выдаются вручную после оплаты: точный срок указан в карточке. Если нужны данные от тебя, спросим в чате бота.'),
     ('Что если что-то не работает?', 'Напиши в чат бота: обращение сразу попадает в поддержку. Если неисправность подтвердится и '
                                       'исправить её не получится, деньги вернутся по правилам страницы <a href="/refund">«Возврат и отмена»</a>.'),
     ('Можно ли вернуть деньги?', 'До выдачи заказа по твоей просьбе возвращается вся сумма. Условия после выдачи описаны на странице '
@@ -30,8 +30,8 @@ FAQ = (
 )
 
 STEPS = ('Открой бота в Telegram, выбери услугу и подтверди условия.', 'Оплати заказ способом, который покажет бот.',
-         'Бот сам увидит оплату и пришлёт сообщение.', 'Бот пришлёт уведомление, когда заказ готов.')
-HIDDEN = ('chatgpt', 'google-ai')  # services of other brands are sold in the bot only, the site shows no third-party marks
+         'Бот сам увидит оплату и пришлёт сообщение.', 'ISP-прокси придут автоматически, остальные заказы выдадим вручную в этом чате.')
+HIDDEN = ('chatgpt', 'google-ai', 'perplexity', 'grok', 'antigravity')  # services of other brands are sold in the bot only, the site shows no third-party marks
 
 
 def li(items):
@@ -45,7 +45,9 @@ def product(item):
     if item['period']:
         period = '7 или 30 дней' if sku == youproxy.SKU else item['period']
         facts.append('<span class="chip">Срок: %s</span>' % esc(period))
-    facts.append('<span class="chip">Выдача: %s</span>' % esc(item['delivery']))
+    delivery = texts.delivery_text(item)
+    if delivery:
+        facts.append('<span class="chip">Выдача: %s</span>' % esc(delivery))
     return f"""
       <article class="product" id="{esc(sku)}">
         <header>
@@ -61,7 +63,7 @@ def product(item):
           <div><h4>Важно</h4><ul data-f="notes">{li(item['notes'])}</ul></div>
         </div>
         <div class="foot">
-          <div class="chips">{''.join(facts)}</div>
+          <div class="chips" data-f="chips">{''.join(facts)}</div>
           <a class="btn" href="{BOT}?start=buy_{esc(sku)}__site">Оформить в Telegram</a>
         </div>
       </article>"""
@@ -196,7 +198,7 @@ fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json()
   if (!data) return;
   var shown = {};
   data.products.forEach(function (p) {
-    if (p.section === 'chatgpt' || p.section === 'google-ai' || /^chatgpt-/.test(p.id)) return;
+    if (p.section === 'chatgpt' || p.section === 'google-ai' || p.section === 'perplexity' || p.section === 'grok' || p.section === 'antigravity' || /^(chatgpt|google-ai|perplexity|grok|antigravity)-/.test(p.id)) return;
     shown[p.id] = true;
     var card = document.getElementById(p.id);
     if (!card) {
@@ -205,12 +207,44 @@ fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json()
       card = document.createElement('article');
       card.className = 'product';
       card.id = p.id;
-      card.innerHTML = '<header><div><h3 data-f="title"></h3><p class="tagline" data-f="description"></p></div><div class="price" data-price></div></header><div class="cols"><div><h4>Как это работает</h4><ol data-f="steps"></ol></div><div><h4>Важно</h4><ul data-f="notes"></ul></div></div><div class="foot"><a class="btn" href="">Купить в Telegram</a></div>';
+      card.innerHTML = '<header><div><h3 data-f="title"></h3><p class="tagline" data-f="description"></p></div><div class="price" data-price></div></header><div class="cols"><div><h4>Как это работает</h4><ol data-f="steps"></ol></div><div><h4>Важно</h4><ul data-f="notes"></ul></div></div><div class="foot"><div class="chips" data-f="chips"></div><a class="btn" href="">Оформить в Telegram</a></div>';
       card.querySelector('a').href = 'https://t.me/FactChainStore_bot?start=buy_' + encodeURIComponent(p.id) + '__site';
-      list.appendChild(card);
+      var other = list.querySelector('.product.other');
+      if (p.category) {
+        var headings = list.querySelectorAll('h3.category');
+        var lastHeading = headings.length ? headings[headings.length - 1].textContent : '';
+        if (lastHeading !== p.category) {
+          var h = document.createElement('h3');
+          h.className = 'category';
+          h.textContent = p.category;
+          if (other) list.insertBefore(h, other); else list.appendChild(h);
+        }
+      }
+      if (other) list.insertBefore(card, other); else list.appendChild(card);
     }
     var node = card.querySelector('[data-price]');
     if (node) node.textContent = (p.starting_price_rub ? 'от ' : '') + (p.starting_price_rub || p.price_rub).toLocaleString('ru-RU').replace(/\\u00a0/g, ' ') + ' ₽';
+    var chips = card.querySelector('[data-f="chips"]');
+    if (chips) {
+      chips.textContent = '';
+      var period = p.id === 'proxy-isp' ? '7 или 30 дней' : (p.period || '');
+      if (period) {
+        var sp = document.createElement('span');
+        sp.className = 'chip';
+        sp.textContent = 'Срок: ' + period;
+        chips.appendChild(sp);
+      }
+      var delivery = (p.delivery || '').trim().replace(/\\.+$/, '');
+      if (['proxy', 'proxy-isp', 'proxy-mobile', 'windows-11-pro'].indexOf(p.id) === -1) {
+        delivery = !delivery ? 'вручную' : (/ручн/i.test(delivery) ? delivery : 'вручную, ' + delivery);
+      }
+      if (delivery) {
+        var sd = document.createElement('span');
+        sd.className = 'chip';
+        sd.textContent = 'Выдача: ' + delivery;
+        chips.appendChild(sd);
+      }
+    }
     var buy = card.querySelector('.foot a');
     var stock = card.querySelector('[data-stock]');
     if (!stock && buy) {
@@ -292,8 +326,8 @@ if (window.crypto && crypto.randomUUID) {
 </script>
 """
 
-WHY = (('Выдача в чате', 'Настройки подключения и уведомления о готовности приходят в Telegram-бота.'),
-       ('Понятные условия', 'Срок, цена, технические условия и что входит указаны в карточке услуги. Условия возврата описаны отдельной страницей.'),
+WHY = (('Автовыдача и ручное оформление', 'ISP-прокси выдаются автоматически после оплаты, остальные товары и услуги оформляем вручную в чате бота.'),
+       ('Понятные условия', 'Срок, цена, способ выдачи и технические условия указаны в карточке услуги. Условия возврата описаны отдельной страницей.'),
        ('Живая поддержка', 'Сообщение в чате бота сразу попадает в поддержку. Вопросы по заказу решаются там же.'))
 
 

@@ -145,4 +145,33 @@ def configure(conn, sku, mode, quantity, low_threshold, cost_kop, owner, now, re
         reserve(conn, row, now)
     for row in paid:
         consume(conn, row, now)
+    notify_waitlist(conn, sku, now)
     return info(conn, sku, now)
+
+
+def notify_waitlist(conn, sku, now):
+    """Inside an active transaction, notify waiting buyers if the product is publicly buyable and has free stock."""
+    from . import outbox, store, texts
+    from .ui import kb
+
+    item = store.product(conn, sku)
+    if not item or not item['active'] or item['section'] == store.HIDDEN:
+        return 0
+    sec = conn.execute('SELECT active FROM sections WHERE key=?', (item['section'],)).fetchone()
+    if sec is not None and not sec['active']:
+        return 0
+    state = info(conn, sku, now)
+    shortage = conn.execute(
+        "SELECT COALESCE(SUM(h.qty),0) FROM shop_stock_holds h JOIN orders o ON o.id=h.order_id "
+        "WHERE h.sku=? AND h.state='shortage' AND o.status IN ('paid','taken')", (sku,)).fetchone()[0]
+    if state['available'] is not None and state['available'] <= shortage:
+        return 0
+    waiters = store.waitlist_pop(conn, sku)
+    if not waiters:
+        return 0
+    markup = kb([('Открыть товар', 'p:%s:' % sku, 'primary', '🛍')]).model_dump_json(exclude_none=True)
+    msg = texts.restock_notice(item)
+    for uid in waiters:
+        outbox.enqueue(conn, 'restock:%s:%d:%d' % (sku, uid, now), 'broadcast',
+                       {'chat': uid, 'text': msg, 'markup': markup}, now)
+    return len(waiters)

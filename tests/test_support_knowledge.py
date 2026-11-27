@@ -52,6 +52,8 @@ class SupportKnowledgeTests(unittest.TestCase):
         self.assertNotRegex(role, r'(?i)системн\w* администратор\w*|сисадмин')
         self.assertRegex(self.text, r'(?i)неизвест\w*.{0,140}старшему')
         self.assertRegex(self.text, r'(?i)YouTube.{0,120}поддержива')
+        self.assertRegex(self.text, r'(?i)isp-прокси.{0,80}автоматическ')
+        self.assertRegex(self.text, r'(?i)остальные товары.{0,80}вручную')
 
 
 if __name__ == '__main__':

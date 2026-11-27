@@ -529,6 +529,24 @@ class AssistantStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assistant.validate_answer({'scope': 'support', 'reply': 'а' * 2001}, scoped)
 
+    def test_catalog_context_excludes_hidden_and_keeps_more_than_twelve_products(self):
+        self.conn.execute("INSERT INTO sections(key,title,active,sort) VALUES ('chatgpt','ChatGPT',1,10),('paused','Paused',0,20)")
+        store.save_product(self.conn, 'test-rub', 'Тестовый платёж', 100, NOW, section=store.HIDDEN)
+        store.save_product(self.conn, 'hidden-sec-item', 'Скрытый раздел', 100000, NOW, section='paused', delivery='до 30 минут')
+        store.save_product(self.conn, 'inactive-item', 'Скрытый товар', 100000, NOW, section='chatgpt', active=0)
+        for index in range(15):
+            store.save_product(self.conn, 'plan-%02d' % index, 'Тариф %d' % index, 100000 + index * 100, NOW,
+                               section='chatgpt', delivery='до 30 минут', sort=index)
+        ticket, _ = tickets.for_message(self.conn, 7, 'Какие тарифы есть?', NOW)
+        catalog = assistant.context(self.conn, ticket['id'])['catalog']
+        skus = [item['sku'] for item in catalog]
+        self.assertNotIn('test-rub', skus)
+        self.assertNotIn('hidden-sec-item', skus)
+        self.assertNotIn('inactive-item', skus)
+        self.assertEqual(len(skus), 15)
+        self.assertIn('plan-14', skus)
+        self.assertEqual(catalog[0]['delivery'], 'вручную, до 30 минут')
+
 
 if __name__ == '__main__':
     unittest.main()

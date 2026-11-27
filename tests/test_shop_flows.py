@@ -326,7 +326,8 @@ class TelegramFlowTests(unittest.TestCase):
         target = Target()
         asyncio.run(self.shop.show_product(target, 'chatgpt-go', ''))
         self.assertIn('Нет в наличии', target.shown[-1][0])
-        self.assertEqual([label for label, _ in buttons(target)], ['Назад'])
+        self.assertEqual([label for label, _ in buttons(target)], ['🔔 Сообщить о поступлении', 'Категория', 'Меню'])
+        self.assertFalse(any(cb.startswith(('b:', 'bn:', 'bb:', 'http')) for _, cb in buttons(target)))
 
     def test_waiting_stock_does_not_issue_windows_key(self):
         with db.tx(self.conn):

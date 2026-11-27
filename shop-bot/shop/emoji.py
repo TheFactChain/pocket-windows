@@ -16,6 +16,8 @@ DRESSED = ('🤖', '🧠', '⚡️', '💻', '💎', '💬', '🛍', '✅', '�
            '📈', '🔗', '🏷', '🌐', '📎', '🆕', '📣', '🏠')
 PATTERN = re.compile('|'.join(re.escape(char[0]) + '️?' for char in DRESSED))
 UI_ICONS = {char.rstrip('️'): (IDS[char], char) for char in DRESSED if char in IDS}
+BRAND_PACK = 'app_set'
+BRAND_ICONS = []
 TAG = re.compile(r'<tg-emoji emoji-id="\d+">(.*?)</tg-emoji>', re.S)
 enabled = True
 
@@ -35,8 +37,41 @@ async def load_android_icons(bot):
         for symbol, alternate in (('🛍', '📦'), ('🛒', '💰')):
             if alternate in icons:
                 icons.setdefault(symbol, icons[alternate])
-        UI_ICONS.clear()
         UI_ICONS.update(icons)
+
+
+async def load_brand_icons(bot, pack_name=BRAND_PACK, folder=None):
+    """Load brand custom emoji pack (app_set) for product logos and admin IconPicker."""
+    target = Path(folder) / (pack_name + '.json') if folder is not None else None
+    try:
+        pack = await bot.get_sticker_set(name=pack_name)
+    except Exception:
+        logging.getLogger(__name__).warning('Brand emoji pack %s not loaded', pack_name)
+        if target is not None and target.is_file():
+            try:
+                BRAND_ICONS[:] = json.loads(target.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('Brand emoji manifest not read', exc_info=True)
+        return
+    loaded = []
+    seen = set()
+    for index, sticker in enumerate(pack.stickers):
+        cid = getattr(sticker, 'custom_emoji_id', None)
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        alt = getattr(sticker, 'emoji', None) or ''
+        loaded.append({'index': index, 'id': cid, 'emoji': alt, 'label': '%s #%d' % (pack_name, index + 1)})
+    if loaded:
+        BRAND_ICONS[:] = loaded
+        if target is not None:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                part = target.with_suffix('.part.json')
+                part.write_text(json.dumps(loaded, ensure_ascii=False, indent=2), encoding='utf-8')
+                part.replace(target)
+            except OSError:
+                logging.getLogger(__name__).warning('Brand emoji manifest not saved', exc_info=True)
 
 
 def icon_id(char):

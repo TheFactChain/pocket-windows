@@ -1,6 +1,6 @@
 # managed: wcp-8pz
 [Unit]
-Description=Pocket Windows support Hermes (Sol customer, Terra supervisor, no tools)
+Description=Pocket Windows support Hermes (Terra customer and supervisor, public documentation lookup)
 After=network-online.target hermes-support-inference.service
 Requires=hermes-support-inference.service
 
@@ -10,6 +10,7 @@ User=hermes-support
 Group=hermes-support
 WorkingDirectory=/opt/hermes-support
 Environment=HOME=/var/lib/hermes-support HERMES_HOME=/var/lib/hermes-support PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/hermes-support/hermes-agent:/opt/hermes-support/hermes-agent/venv/lib/python3.11/site-packages
+Environment=SUPPORT_CUSTOMER_MODEL=gpt-6.1-terra SUPPORT_PUBLIC_WEB=1
 ExecStart=/opt/hermes-support/python/bin/python3.11 -B /opt/hermes-support/runtime.py
 LoadCredential=support-agent-key:/etc/hermes-support/support-agent-key
 LoadCredential=support-inference-key:/etc/hermes-support/support-inference-key

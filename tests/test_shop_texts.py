@@ -50,10 +50,11 @@ class SeedAndTextTests(unittest.TestCase):
     def test_the_card_tells_everything_in_one_message(self):
         row = store.product(self.conn, 'claude-kyc')
         text = texts.product(row)
-        for part in ('Запрос на верификацию Claude (KYC)', 'Как это работает', '1. После оплаты', 'Важно',
-                     'пройди её самостоятельно', 'возврат оплаты', 'Выдача вручную в чате',
+        for part in ('Запрос на верификацию Claude (KYC)', 'Что входит и как получить', '– После оплаты', 'Условия и важное',
+                     '──────────────────────', 'пройди её самостоятельно', 'возврат оплаты', 'Выдача:</b> вручную в чате',
                      texts.rub(25000), esc_text(row['description'])):
             self.assertIn(part, text)
+        self.assertNotIn('• ', text)
         self.assertLess(len(texts.product(row, bonus=100, promo='X' * 64, discount=100)), 4096)
 
 
@@ -75,8 +76,12 @@ class SeedAndTextTests(unittest.TestCase):
     def test_no_long_dash_or_middle_dot_in_what_the_buyer_reads(self):
         stats = {'invited': 1, 'bought': 1, 'earned': 100, 'percent': 3, 'left': 6}
         info = {'count': 1, 'sum': 100, 'balance': 100}
-        samples = [texts.home('A'), texts.catalog_text(), texts.profile_text('A', 1, info), texts.referral_text(stats, 'l'),
-                   texts.help_short(), texts.bonus_earned(100), texts.my_orders([])]
+        samples = [texts.home('A'), texts.home('A', 'от 390 ₽'), texts.catalog_text(), texts.profile_text('A', 1, info),
+                   texts.balance_text(15000, []), texts.partner_text(), texts.partner_apply_prompt(),
+                   texts.cashback_earned(24500), texts.abandoned_order({'id': 'abc', 'title': 'Тариф', 'amount_kop': 10000}),
+                   texts.referral_text(stats, 'l'), texts.help_short(), texts.help_text('docs'),
+                   texts.paid({'id': 'abc', 'title': 'Тариф'}, 'вручную, до 30 минут'),
+                   texts.BOT_DESCRIPTION, texts.BOT_SHORT, texts.bonus_earned(100), texts.my_orders([])]
         samples += [texts.product(store.product(self.conn, item['sku']), 100) for item in seed.PRODUCTS]
         for section in seed.SECTIONS:
             samples += [str(value) for value in section.values()]
@@ -171,6 +176,27 @@ class SeedAndTextTests(unittest.TestCase):
         row = {'id': 'abc', 'title': 'Claude Pro'}
         self.assertIn('Нажми кнопку ниже', texts.paid(row, 'до 30 минут', 'Пришли почту.'))
         self.assertNotIn('Нажми кнопку ниже', texts.paid(row, 'до 30 минут'))
+        self.assertIn('вручную, до 30 минут', texts.paid(row, 'до 30 минут'))
+        chatgpt_paid = texts.paid(row, 'вручную, обычно до 30 минут, не более 24 часов')
+        self.assertIn('Оформляем заказ вручную, обычно до 30 минут, не более 24 часов.', chatgpt_paid)
+        self.assertEqual(chatgpt_paid.lower().count('обычно'), 1)
+        self.assertEqual(chatgpt_paid.lower().count('вручную'), 1)
+        self.assertIn('Оформляем заказ вручную в ближайшее время.', texts.paid(row, ''))
+        self.assertIn('Оформляем заказ вручную в ближайшее время.', texts.paid(row, None))
+        self.assertIn('Оформляем заказ: ручная выдача.', texts.paid(row, 'ручная выдача.'))
+        self.assertNotIn('..', texts.paid(row, 'до 30 минут.'))
+
+    def test_manual_delivery_is_explicit_for_everything_except_proxies(self):
+        store.save_product(self.conn, 'perplexity-1m', 'Perplexity 1 мес', 239000, NOW, delivery='до 30 минут', section='chatgpt')
+        store.save_product(self.conn, 'grok-prem', 'Grok Premium', 399000, NOW, delivery='', section='chatgpt')
+        self.assertIn('Выдача:</b> вручную, до 30 минут', texts.product(store.product(self.conn, 'perplexity-1m')))
+        self.assertIn('Выдача:</b> вручную', texts.product(store.product(self.conn, 'grok-prem')))
+        self.assertIn('Выдача:</b> автоматически', texts.product(store.product(self.conn, 'proxy-isp')))
+        self.assertIn('вручную', texts.home('A').lower())
+        self.assertIn('вручную', texts.help_text('docs').lower())
+        self.assertNotIn('Windows', texts.BOT_DESCRIPTION)
+        self.assertNotIn('Windows', texts.BOT_SHORT)
+        self.assertLessEqual(len(texts.BOT_SHORT), 120)
 
 
 class MigrationTests(unittest.TestCase):

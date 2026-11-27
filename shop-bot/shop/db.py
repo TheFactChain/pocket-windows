@@ -78,10 +78,14 @@ CREATE TABLE tickets (
 );
 """
 
-VERSION = 25
+VERSION = 26
 
 # Each step runs once, in a transaction, on a database that is one version behind.
 MIGRATIONS = {
+    26: ['CREATE TABLE IF NOT EXISTS stock_waitlist ('
+         'sku TEXT NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, '
+         'PRIMARY KEY(sku, user_id))',
+         'CREATE INDEX IF NOT EXISTS stock_waitlist_sku ON stock_waitlist(sku)'],
     # who accepted which revision of the four documents, and when: evidence for disputes and chargebacks
     25: ['CREATE TABLE IF NOT EXISTS terms_acceptance (user_id INTEGER NOT NULL, docs TEXT NOT NULL, versions TEXT NOT NULL, '
          'accepted_at INTEGER NOT NULL, PRIMARY KEY(user_id, docs))'],

@@ -391,6 +391,8 @@ def rename_section(conn, key, title):
 # ----- referral program and the bonus balance -----
 # A referrer earns a percent of the money each invited buyer pays. The percent grows with the number of invited people who bought.
 LEVELS = ((15, 7), (7, 5), (0, 3))  # (buyers needed, percent), highest first
+CASHBACK_PERCENT = 5
+CASHBACK_MIN_KOP = 10000  # 100 RUB; test payments and free bonus orders earn no cashback
 MIN_TO_PAY = 1000  # kopecks: the smallest sum a payment page takes; a bonus never leaves less than this to pay
 BOUGHT = (PAID, TAKEN, DELIVERED)
 RENEW = re.compile(r'renew:(\d+)$')
@@ -459,6 +461,76 @@ def _book(conn, user_id, delta, kind, order_id, now):
     conn.execute('INSERT OR IGNORE INTO ledger(user_id, delta_kop, kind, order_id, ts) VALUES (?,?,?,?,?)', (user_id, delta, kind, order_id, now))
 
 
+def cashback_kop(amount_kop, sku=''):
+    if sku == 'test-rub' or sku in seed.PROXY_KINDS or amount_kop < CASHBACK_MIN_KOP:
+        return 0
+    return amount_kop * CASHBACK_PERCENT // 100
+
+
+def _credit_cashback(conn, row, now):
+    if row is None:
+        return 0
+    earned = cashback_kop(row['amount_kop'], row['sku'])
+    if earned > 0:
+        _book(conn, row['user_id'], earned, 'cashback', row['id'], now)
+    return earned
+
+
+def ledger_recent(conn, user_id, limit=5):
+    return conn.execute('SELECT delta_kop, kind, order_id, ts FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT ?',
+                        (user_id, limit)).fetchall()
+
+
+def monthly_sales(conn, sku, now):
+    return conn.execute('SELECT COUNT(*) FROM orders WHERE sku=? AND status IN (?,?,?) AND created_at>=?',
+                        (sku,) + BOUGHT + (now - 30 * 86400,)).fetchone()[0]
+
+
+def waitlist_add(conn, sku, user_id, now):
+    with tx(conn):
+        cur = conn.execute('INSERT OR IGNORE INTO stock_waitlist(sku, user_id, created_at) VALUES (?,?,?)', (sku, user_id, now))
+        return cur.rowcount == 1
+
+
+def waitlist_has(conn, sku, user_id):
+    return conn.execute('SELECT 1 FROM stock_waitlist WHERE sku=? AND user_id=?', (sku, user_id)).fetchone() is not None
+
+
+def waitlist_skus(conn):
+    return [row[0] for row in conn.execute('SELECT DISTINCT sku FROM stock_waitlist').fetchall()]
+
+
+def waitlist_pop(conn, sku):
+    assert conn.in_transaction, 'waitlist_pop must run inside a transaction'
+    rows = conn.execute(
+        'SELECT w.user_id FROM stock_waitlist w JOIN users u ON u.id=w.user_id '
+        'WHERE w.sku=? AND u.banned=0 ORDER BY w.created_at', (sku,)).fetchall()
+    conn.execute('DELETE FROM stock_waitlist WHERE sku=?', (sku,))
+    return [row['user_id'] for row in rows]
+
+
+def abandoned_pending(conn, now, min_age=7200, max_age=14400):
+    """At most one unpaid non-renewal order per active buyer aged 2-4 hours."""
+    rows = conn.execute(
+        "SELECT o.* FROM orders o "
+        "JOIN users u ON u.id=o.user_id "
+        "JOIN products p ON p.sku=o.sku "
+        "LEFT JOIN sections s ON s.key=p.section "
+        "WHERE o.status=? AND o.amount_kop>0 AND o.sku<>'test-rub' AND o.source NOT LIKE 'renew%' "
+        "AND u.banned=0 AND p.active=1 AND p.section<>'hidden' AND (s.key IS NULL OR s.active=1) "
+        "AND o.expires_at>? AND o.created_at<=? AND o.created_at>=? "
+        "AND NOT EXISTS (SELECT 1 FROM orders p2 WHERE p2.user_id=o.user_id AND p2.sku=o.sku "
+        "AND p2.status IN (?,?,?,?) AND COALESCE(p2.paid_at, p2.created_at)>=o.created_at) "
+        "ORDER BY o.created_at DESC",
+        (PENDING, now, now - min_age, now - max_age) + BOUGHT + (REVIEW,)).fetchall()
+    seen, out = set(), []
+    for row in rows:
+        if row['user_id'] not in seen:
+            seen.add(row['user_id'])
+            out.append(row)
+    return out
+
+
 def _settle(conn, order_id, now, received=None):
     """Inside the transaction that made the order paid: the bonus part is spent and the referrer earns. Repeats change nothing."""
     row = order(conn, order_id)
@@ -498,6 +570,9 @@ def _unsettle(conn, order_id, now, give_back):
     """A refund or a chargeback takes the referrer's bonus back; a refund also returns the buyer's spent bonus."""
     for row in conn.execute("SELECT user_id, delta_kop FROM ledger WHERE order_id=? AND kind='bonus'", (order_id,)).fetchall():
         _book(conn, row['user_id'], -row['delta_kop'], 'cancel', order_id, now)
+    for row in conn.execute("SELECT user_id, delta_kop FROM ledger WHERE order_id=? AND kind='cashback'", (order_id,)).fetchall():
+        _book(conn, row['user_id'], -row['delta_kop'], 'cashback-cancel', order_id, now)
+    conn.execute("UPDATE ledger SET notified=1 WHERE order_id=? AND kind IN ('bonus','cashback')", (order_id,))
     if give_back:
         for row in conn.execute("SELECT user_id, delta_kop FROM ledger WHERE order_id=? AND kind='spend'", (order_id,)).fetchall():
             _book(conn, row['user_id'], -row['delta_kop'], 'unspend', order_id, now)
@@ -509,7 +584,7 @@ def _unsettle(conn, order_id, now, give_back):
 
 
 def unnotified_bonuses(conn):
-    return conn.execute("SELECT * FROM ledger WHERE kind='bonus' AND notified=0 ORDER BY id").fetchall()
+    return conn.execute("SELECT * FROM ledger WHERE kind IN ('bonus','cashback') AND notified=0 ORDER BY id").fetchall()
 
 
 def mark_notified(conn, ledger_id):
@@ -1004,6 +1079,7 @@ def _move_locked(conn, order_id, allowed, status, now, *, changed=None, receipt=
         _settle(conn, order_id, now, (pay['paid_kop'] if pay['received_currency'] == 'RUB' else 0) if pay else None)
     elif status == DELIVERED:
         metrics.capture(conn, 'delivered:' + order_id, 'delivered', now, order_id=order_id)
+        _credit_cashback(conn, row, now)
     elif status == REFUNDED:
         _unsettle(conn, order_id, now, give_back=True)
     updated = order(conn, order_id)

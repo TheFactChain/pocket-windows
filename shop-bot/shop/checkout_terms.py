@@ -94,4 +94,6 @@ def telegram_link(conn, key, item, user_id, source, qty, now):
 
 
 def disclosure():
-    return 'Нажимая кнопку оплаты, ты принимаешь условия заказа.\n' + docs_line(seed.DOCS)
+    short = (('Оферта', seed.DOCS[0][1]), ('Соглашение', seed.DOCS[1][1]),
+             ('Данные', seed.DOCS[2][1]), ('Возврат', seed.DOCS[3][1]))
+    return 'Условия заказа: ' + ' | '.join('<a href="%s">%s</a>' % (url, name) for name, url in short)

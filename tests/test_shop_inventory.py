@@ -88,6 +88,26 @@ class InventoryTests(unittest.TestCase):
         store.refund(self.conn, order['id'], NOW + 3)
         self.assertEqual(0, inventory.info(self.conn, 'digital-item', NOW + 3)['quantity'])
 
+    def test_restock_notifies_waitlist_and_cashback_credits_on_delivery_and_cancels_on_refund(self):
+        store.upsert_user(self.conn, 7, '', '', NOW)
+        self.configure(0)
+        self.assertTrue(store.waitlist_add(self.conn, 'digital-item', 7, NOW))
+        self.assertFalse(store.waitlist_add(self.conn, 'digital-item', 7, NOW + 1))
+        self.configure(1)
+        self.assertFalse(store.waitlist_has(self.conn, 'digital-item', 7))
+        rows = self.conn.execute("SELECT key, kind FROM outbox WHERE key LIKE 'restock:digital-item:7:%'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['kind'], 'broadcast')
+
+        store.save_product(self.conn, 'paid-sub', 'Подписка', 200000, NOW)
+        order = store.create_order(self.conn, 7, 'paid-sub', 'bot', NOW + 2)
+        store.force_paid(self.conn, order['id'], NOW + 3)
+        self.assertEqual(store.balance(self.conn, 7), 0, 'cashback is not credited before delivery')
+        store.deliver(self.conn, order['id'], NOW + 4)
+        self.assertEqual(store.balance(self.conn, 7), 10000, '5% of 2000 RUB = 100 RUB cashback')
+        store.refund(self.conn, order['id'], NOW + 5)
+        self.assertEqual(store.balance(self.conn, 7), 0, 'refund cancels cashback cleanly')
+
 
 if __name__ == '__main__':
     unittest.main()

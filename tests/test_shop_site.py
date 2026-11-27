@@ -29,7 +29,15 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn('buy_windows-11-pro', html)
         self.assertNotIn('chatgpt.com/api/auth/session', html)
         self.assertIn("p.section === 'chatgpt'", html)
+        self.assertIn("p.section === 'google-ai'", html)
+        self.assertIn("p.section === 'perplexity'", html)
+        self.assertIn("p.section === 'grok'", html)
+        self.assertIn("p.section === 'antigravity'", html)
+        self.assertIn('/^(chatgpt|google-ai|perplexity|grok|antigravity)-/.test(p.id)', html)
         self.assertIn('buy_proxy', html)
+        self.assertIn('остальные товары и услуги выдаются вручную', html.lower())
+        self.assertIn('data-f="chips"', html)
+        self.assertIn('.product.other', html)
 
     def test_index_is_up_to_date_with_the_product_texts(self):
         self.assertEqual((SITE / 'index.html').read_text(encoding='utf-8'), build_module().render(),
