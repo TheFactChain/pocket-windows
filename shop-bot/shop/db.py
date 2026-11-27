@@ -78,10 +78,15 @@ CREATE TABLE tickets (
 );
 """
 
-VERSION = 26
+VERSION = 27
 
 # Each step runs once, in a transaction, on a database that is one version behind.
 MIGRATIONS = {
+    27: ["ALTER TABLE products ADD COLUMN receipt_title TEXT NOT NULL DEFAULT ''",
+         "ALTER TABLE products ADD COLUMN site_visible INTEGER NOT NULL DEFAULT 0",
+         "ALTER TABLE orders ADD COLUMN receipt_title TEXT NOT NULL DEFAULT ''",
+         "UPDATE products SET site_visible=1 WHERE sku='proxy-isp'",
+         "UPDATE products SET description='Архивная позиция.', notes='', steps='' WHERE sku='proxy-mobile' AND active=0"],
     26: ['CREATE TABLE IF NOT EXISTS stock_waitlist ('
          'sku TEXT NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, '
          'PRIMARY KEY(sku, user_id))',

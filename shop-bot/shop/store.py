@@ -153,9 +153,10 @@ def seed_catalog(conn, sections, items, now, version=None):
                 conn.execute('UPDATE products SET %s, updated_at=? WHERE sku=?' % ', '.join('%s=?' % name for name in names),
                              [text[name] for name in names[:-1]] + [item['price_kop'], now, item['sku']])
             else:
-                names = list(text) + ['sku', 'price_kop', 'active', 'updated_at']
+                names = list(text) + ['sku', 'price_kop', 'active', 'site_visible', 'updated_at']
+                visible = int(item.get('site_visible', item['sku'] == youproxy.SKU))
                 conn.execute('INSERT INTO products(%s) VALUES (%s)' % (','.join(names), ','.join('?' * len(names))),
-                             [text[name] for name in text] + [item['sku'], item['price_kop'], int(item.get('active', True)), now])
+                             [text[name] for name in text] + [item['sku'], item['price_kop'], int(item.get('active', True)), visible, now])
         conn.execute("INSERT INTO kv(key,value) VALUES ('seed-texts',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(version),))
 
 
@@ -184,12 +185,17 @@ def lines_of(value):
     return [line.strip() for line in (value or '').split('\n') if line.strip()]
 
 
-def catalog(conn, now, base=''):
+def catalog(conn, now, base='', *, public_only=False):
     """The JSON the Launcher and the site show. Version 2 adds sections, steps, notes and logo images; the fields of
     version 1 stay, so older Launchers keep working. Prices in whole rubles when they are whole, otherwise with kopecks."""
     items = []
+    shown_sections = []
     for section in grouped(conn):
-        for row in section['items']:
+        section_items = [row for row in section['items'] if not public_only or row['site_visible']]
+        if not section_items:
+            continue
+        shown_sections.append(section)
+        for row in section_items:
             price = row['price_kop'] / 100
             steps, notes = lines_of(row['steps']), lines_of(row['notes'])
             stock = inventory.info(conn, row['sku'], now)
@@ -207,14 +213,14 @@ def catalog(conn, now, base=''):
                           'image_url': '%s/media/%s' % (base, stock['image_id']) if base and stock['image_id'] else image})
     shown = [{'key': s['key'], 'title': s['title'], 'blurb': s['blurb'],
               'image_url': '%s/emoji/%s.png' % (base, s['logo']) if base and s['logo'] else ''}
-             for s in grouped(conn)]
+             for s in shown_sections]
     return {'version': 2, 'updated': now, 'sections': shown, 'products': items}
 
 
 # ----- editing the catalog from Telegram -----
-EDITABLE = {'title': ('Название', 60), 'description': ('Коротко о товаре', 200), 'steps': ('Как это работает', 1200),
-            'notes': ('Важно', 1200), 'period': ('Срок', 40), 'delivery': ('Выдача', 60), 'section': ('Раздел', 32),
-            'bulk_prices': ('Оптовые цены', 100)}
+EDITABLE = {'title': ('Название', 60), 'receipt_title': ('Название для чека', 128), 'description': ('Коротко о товаре', 200),
+            'steps': ('Как это работает', 1200), 'notes': ('Важно', 1200), 'period': ('Срок', 40), 'delivery': ('Выдача', 60),
+            'section': ('Раздел', 32), 'bulk_prices': ('Оптовые цены', 100)}
 SKU = re.compile(r'[a-z0-9][a-z0-9-]{1,31}\Z')
 TRANSLIT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя', ['a', 'b', 'v', 'g', 'd', 'e', 'e', 'zh', 'z', 'i', 'y', 'k', 'l', 'm', 'n', 'o', 'p',
                 'r', 's', 't', 'u', 'f', 'h', 'c', 'ch', 'sh', 'sch', '', 'y', '', 'e', 'yu', 'ya']))
@@ -869,19 +875,21 @@ def create_order(conn, user_id, sku, source, now, allow_free=False, qty=1, *, bo
             title += ', ' + youproxy.COUNTRIES[country].split(' ', 1)[1]
         if plan:
             title += ', %d дней' % plan[1]
+        from . import fiscal
+        receipt_title = fiscal.resolve_receipt_title(item, qty=qty, source=source)
         unit = inventory.info(conn, sku, now)['cost_kop']
         cost = unit * qty if unit is not None else None
         conn.execute(
-            'INSERT INTO orders(id, user_id, sku, title, amount_kop, bonus_kop, promo, discount_kop, qty, status, source, created_at, expires_at, updated_at, cost_snapshot_kop, receipt_email) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (order_id, user_id, sku, title, to_pay, bonus, code, discount, qty, PENDING, source[:64], now, now + ORDER_TTL, now, cost, receipt_email(conn, user_id)))
+            'INSERT INTO orders(id, user_id, sku, title, receipt_title, amount_kop, bonus_kop, promo, discount_kop, qty, status, source, created_at, expires_at, updated_at, cost_snapshot_kop, receipt_email) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (order_id, user_id, sku, title, receipt_title, to_pay, bonus, code, discount, qty, PENDING, source[:64], now, now + ORDER_TTL, now, cost, receipt_email(conn, user_id)))
         inventory.reserve(conn, order(conn, order_id), now)
         for target_id in ids:
             conn.execute('INSERT INTO order_proxies(order_id, proxy_id) VALUES (?,?)', (order_id, target_id))
         event(conn, order_id, 'created', {'sku': sku, 'qty': qty, 'amount_kop': to_pay, 'bonus_kop': bonus, 'promo': code, 'discount_kop': discount,
                                           'source': source[:64]}, now)
         if acceptance:
-            event(conn, order_id, 'checkout-accepted', acceptance, now)
+            event(conn, order_id, 'checkout-accepted', dict(acceptance, receipt_title=receipt_title), now)
         metrics.checkout(conn, order(conn, order_id), now)
         if to_pay == 0:
             inventory.consume(conn, order(conn, order_id), now)

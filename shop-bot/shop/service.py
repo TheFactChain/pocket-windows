@@ -2,7 +2,7 @@
 import hashlib
 import hmac
 
-from . import store, youproxy
+from . import fiscal, store, youproxy
 from .providers import BadNotification, ProviderError
 
 FRESH = 3600
@@ -40,7 +40,7 @@ def checkout(conn, provider, user_id, sku, source, now, urls, qty=1, *, renewal_
         return provider.form_methods(old_url) if provider.name == 'payanyway' else old_url
     buyer = dict(conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone())
     try:
-        ext_id, url = provider.create(pid, order['title'], order['amount_kop'], buyer, urls)
+        ext_id, url = provider.create(pid, fiscal.order_receipt_title(conn, order), order['amount_kop'], buyer, urls)
     except ProviderError as error:
         store.fail_payment(conn, pid, str(error), now)
         raise

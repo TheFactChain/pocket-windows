@@ -10,7 +10,7 @@ import time
 
 from aiohttp import web
 
-from . import assistant, checkout_terms, db, flows, isp_probe, metrics, office as office_api, proxy_subscription, seed, service, store, tickets, youproxy, youproxy_api
+from . import assistant, checkout_terms, db, fiscal, flows, isp_probe, metrics, office as office_api, proxy_subscription, seed, service, store, tickets, youproxy, youproxy_api
 from .isp_work import quote_renewal
 from .providers import BadNotification, ProviderError
 
@@ -132,7 +132,7 @@ def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='',
             order = outcome.order
             amount = outcome.receipt_amount_kop
             quantity = order['qty'] if amount == order['amount_kop'] else 1
-            response = web.Response(body=provider.receipt_response(outcome.payment['pid'], order['title'], amount, quantity,
+            response = web.Response(body=provider.receipt_response(outcome.payment['pid'], fiscal.order_receipt_title(conn, order), amount, quantity,
                                                                   customer_email=order['receipt_email']),
                                     content_type='application/xml', charset='utf-8')
         else:
@@ -145,7 +145,7 @@ def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='',
         return response
 
     async def catalog(request):
-        data = await asyncio.to_thread(store.catalog, conn, int(time.time()), seed.SITE + '/pocket-shop/v1' if pictures else '')
+        data = await asyncio.to_thread(store.catalog, conn, int(time.time()), seed.SITE + '/pocket-shop/v1' if pictures else '', public_only=True)
         return web.Response(text=json.dumps(data, ensure_ascii=False), content_type='application/json',
                             headers={'Cache-Control': 'max-age=30'})
 
@@ -229,8 +229,9 @@ def make_app(conn, providers, announce, link_key=b'', urls=None, support_key='',
         except (ValueError, TypeError):
             return web.json_response({'error': 'Некорректное событие.'}, status=400)
         response = web.json_response({'link': token} if token else {'ok': True}, headers={'Cache-Control': 'no-store'})
-        response.set_cookie(visit_cookie, device, path='/pocket-shop/v1', httponly=True, secure=True,
-                            samesite='Lax', max_age=90 * 86400)
+        if event.get('consent') is not False:
+            response.set_cookie(visit_cookie, device, path='/pocket-shop/v1', httponly=True, secure=True,
+                                samesite='Lax', max_age=90 * 86400)
         return response
 
     async def support_proxy_check(request):

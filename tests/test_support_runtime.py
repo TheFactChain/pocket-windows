@@ -168,7 +168,7 @@ class SupportRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.respond(context, 'product facts', 'key', Agent), payload)
         self.assertEqual(calls[0][0], context)
         prompt = calls[0][1]
-        for rule in ('scope', 'offtopic', 'abuse', 'resolved', 'YouTube', 'инструкции', 'product facts', 'escalate_with_draft'):
+        for rule in ('scope', 'offtopic', 'abuse', 'resolved', 'лимиты', 'инструкции', 'product facts', 'escalate_with_draft'):
             with self.subTest(rule=rule):
                 self.assertIn(rule, prompt)
 
@@ -259,7 +259,7 @@ class SupportRuntimeTests(unittest.TestCase):
         self.assertNotIn('жилой', prompt)
         self.assertNotIn('Спор по расхождению геобаз или типу сети передай человеку', prompt)
         for text in ('support_order', 'НЕ резидентские', 'proxy_check', 'auth_failed', '1400 символов',
-                     'Оферта от 23.11.2026', 'ipinfo.io', 'ip2location.com', 'escalate_with_draft',
+                     'Оферта от 28.11.2026', 'ipinfo.io', 'ip2location.com', 'escalate_with_draft',
                      'Pocket Windows v2', 'Pocket Android', 'ISP-прокси'):
             self.assertIn(text, prompt)
 

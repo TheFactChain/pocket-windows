@@ -1,7 +1,14 @@
 """A new support-only broker. Existing Hermes services/configuration are never changed."""
 import hmac
 import os
+import sys
 from pathlib import Path
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import pii_shield  # noqa: E402
 
 MODELS = {'gpt-6.1-terra', 'gpt-6.2-sol'}
 UPSTREAM = 'https://chatgpt.com/backend-api/codex/responses'
@@ -34,6 +41,10 @@ def prepare_request(body):
             seen.add(name)
             checked_tools.append(item)
     clean = {k: body[k] for k in ('model', 'stream', 'instructions', 'input') if k in body}
+    if 'input' in clean:
+        if os.environ.get('ALLOW_UPSTREAM_IMAGES', '0') != '1':
+            clean['input'], _ = pii_shield.strip_upstream_images(clean['input'])
+        clean['input'] = pii_shield.scrub_json(clean['input'])
     clean['store'] = False
     clean['reasoning'] = {'effort': 'medium'}
     clean.setdefault('instructions', 'Answer the support request.')

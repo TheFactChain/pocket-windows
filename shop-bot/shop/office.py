@@ -104,9 +104,10 @@ def _save_product(conn, data, sku, owner, now, uploads):
         sort = _integer(data.get('sort', old.get('sort', 100)), 'Порядок', -10000, 100000)
         period_days = _integer(data.get('period_days', old.get('period_days', 0)), 'Период', 0, 3650)
         active = _active(data.get('active', old.get('active', 1) if sku else 1))
+        site_visible = _active(data.get('site_visible', old.get('site_visible', 0) if sku else 0))
         raw_bulk = _text(data.get('bulk_prices', old.get('bulk_prices', '')), 'Оптовые цены', 100)
         fields.update(title=title, price_kop=price, section=section, category=section, logo=logo, sort=sort,
-                      active=active, bulk_prices='', period_days=period_days, updated_at=now)
+                      active=active, site_visible=site_visible, bulk_prices='', period_days=period_days, updated_at=now)
         new = sku is None
         if new:
             sku = data.get('sku') or store.make_sku(conn, title)

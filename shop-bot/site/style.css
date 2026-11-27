@@ -97,6 +97,12 @@ footer a { color: var(--muted); }
 .doc h2 { text-align: left; font-size: 20px; margin: 30px 0 8px; }
 .doc p, .doc li { color: #d1d1d6; }
 .doc ul { padding-left: 22px; }
+.notice { max-width: 820px; margin: 0 auto 24px; padding: 12px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--muted); font-size: 13.5px; text-align: center; }
+.cookie-banner { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 960px; margin: 0 auto; padding: 16px 20px; background: rgba(28, 28, 30, .96); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 12px 40px rgba(0, 0, 0, .6); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; z-index: 30; font-size: 13.5px; color: var(--muted); }
+.cookie-banner[hidden] { display: none; }
+.cookie-text { flex: 1 1 320px; }
+.cookie-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.cookie-actions .btn { padding: 9px 18px; font-size: 13.5px; cursor: pointer; }
 
 @media (max-width: 720px) {
   .hero { padding: 56px 0 44px; }

@@ -19,11 +19,11 @@ FAQ = (
     ('Как оплатить?', 'Открой заказ в Telegram. Бот покажет подключённый платёжный сервис или реквизиты СБП для этого заказа. '
                       'После оплаты формируется электронный чек НПД.'),
     ('Как быстро выполняется заказ?', 'ISP-прокси выдаются автоматически: обычно от нескольких секунд до 5 минут, при технических работах '
-                                      'или ручной проверке до 24 часов. Настройки появятся в разделе «Мои прокси». Все остальные товары и услуги '
+                                      'или ручной проверке до 24 часов. Настройки появятся в разделе «Мои прокси». Все остальные услуги '
                                       'выдаются вручную после оплаты: точный срок указан в карточке. Если нужны данные от тебя, спросим в чате бота.'),
     ('Что если что-то не работает?', 'Напиши в чат бота: обращение сразу попадает в поддержку. Если неисправность подтвердится и '
                                       'исправить её не получится, деньги вернутся по правилам страницы <a href="/refund">«Возврат и отмена»</a>.'),
-    ('Можно ли вернуть деньги?', 'До выдачи заказа по твоей просьбе возвращается вся сумма. Условия после выдачи описаны на странице '
+    ('Можно ли вернуть деньги?', 'До выдачи заказа по твоей просьбе возвращается вся сумма. Условия после выдачи описаны по закону «О защите прав потребителей» на странице '
                                   '<a href="/refund">«Возврат и отмена»</a>.'),
     ('Безопасно ли платить?', 'Используй способ оплаты, который показан в заказе. Не отправляй данные карты, пароли и коды входа в чат.'),
     ('Нужен ли аккаунт?', 'Требования для конкретного сервиса указаны в карточке в Telegram.'),
@@ -31,7 +31,7 @@ FAQ = (
 
 STEPS = ('Открой бота в Telegram, выбери услугу и подтверди условия.', 'Оплати заказ способом, который покажет бот.',
          'Бот сам увидит оплату и пришлёт сообщение.', 'ISP-прокси придут автоматически, остальные заказы выдадим вручную в этом чате.')
-HIDDEN = ('chatgpt', 'google-ai', 'perplexity', 'grok', 'antigravity')  # services of other brands are sold in the bot only, the site shows no third-party marks
+HIDDEN = ('chatgpt', 'claude', 'google-ai', 'perplexity', 'grok', 'antigravity')  # services of other brands are sold in the bot only, the site shows no third-party marks
 
 
 def li(items):
@@ -93,7 +93,7 @@ def catalog():
     return '\n'.join(out)
 
 
-NAV_DOCS = (('offer', 'Оферта'), ('terms', 'Соглашение'), ('privacy', 'Конфиденциальность'), ('refund', 'Возврат'))
+NAV_DOCS = (('offer', 'Оферта'), ('terms', 'Соглашение'), ('privacy', 'Конфиденциальность'), ('consent', 'Согласие ПДн'), ('refund', 'Возврат'))
 HEAD = """<!doctype html>
 <html lang="ru">
 <head>
@@ -122,10 +122,35 @@ def top(nav):
 
 
 FOOT = f"""<footer><div class="wrap">
-  <div class="docs">{docs_links()}</div>
+  <div class="docs">{docs_links()}<a href="#cookie-settings" id="cookie-settings">Настройки cookie</a></div>
   <div class="small">Побережный Даниил Борисович, плательщик налога на профессиональный доход, ИНН 744515571568. Связь: бот <a href="{BOT}">@FactChainStore_bot</a>, <a href="{CONTACT}">t.me/benbadben</a></div>
   <div class="small">Исполнитель оказывает самостоятельные информационно-технологические услуги. Точные технические параметры и условия каждого тарифа указаны в карточке услуги в Telegram-боте до оплаты.</div>
 </div></footer>
+<aside id="cookie-banner" class="cookie-banner" hidden aria-label="Настройки cookie">
+  <div class="cookie-text">Мы используем собственный аналитический cookie <code>factchain_visit</code> (хранится на сервере в РФ до 90 дней) для учёта посещений витрины и переходов в Telegram-бот. Рекламные трекеры не используются. Подробнее: <a href="/privacy">Политика данных</a> и <a href="/consent">Согласие на ПДн</a>.</div>
+  <div class="cookie-actions">
+    <button type="button" class="btn" id="cookie-accept">Принять</button>
+    <button type="button" class="btn ghost" id="cookie-decline">Отклонить</button>
+  </div>
+</aside>
+"""
+
+
+COOKIE_DOC_SCRIPT = """<script>
+(function () {
+  var banner = document.getElementById("cookie-banner");
+  if (!banner) return;
+  var saved = null;
+  try { saved = localStorage.getItem("fc_cookie_consent"); } catch (_) {}
+  if (saved !== "yes" && saved !== "no") banner.hidden = false;
+  var accept = document.getElementById("cookie-accept");
+  var decline = document.getElementById("cookie-decline");
+  var settings = document.getElementById("cookie-settings");
+  if (accept) accept.addEventListener("click", function () { try { localStorage.setItem("fc_cookie_consent","yes"); } catch (_) {} banner.hidden = true; });
+  if (decline) decline.addEventListener("click", function () { try { localStorage.setItem("fc_cookie_consent","no"); } catch (_) {} banner.hidden = true; });
+  if (settings) settings.addEventListener("click", function (e) { e.preventDefault(); try { localStorage.removeItem("fc_cookie_consent"); } catch (_) {} banner.hidden = false; });
+})();
+</script>
 """
 
 
@@ -138,7 +163,7 @@ def document(slug):
   <p class="date">{legal.UPDATED_PURCHASE if slug in ('offer', 'terms', 'refund') else legal.UPDATED}</p>
   {body}
 </main>
-""" + FOOT + '</body>\n</html>\n')
+""" + FOOT + COOKIE_DOC_SCRIPT + '</body>\n</html>\n')
 
 
 def render():
@@ -152,14 +177,15 @@ def render():
             + f"""<main>
   <section class="hero"><div class="wrap">
     <h1>ISP-прокси<br><span class="grad">и сопровождение онлайн-сервисов</span></h1>
-    <p class="lead">Статические IP с готовыми профилями для Pocket, Happ, браузеров и приложений с HTTP(S) и SOCKS5 <strong>от {texts.rub(youproxy.WEEK_PRICE_KOP)}</strong>. Технические условия указаны в карточке услуги.</p>
+    <p class="lead">Статические IPv4 для разработки, тестирования ПО, сетевой диагностики и веб-аналитики с готовыми профилями для Pocket, Happ и клиентов HTTP(S)/SOCKS5 <strong>от {texts.rub(youproxy.WEEK_PRICE_KOP)}</strong>. Технические условия указаны в карточке услуги.</p>
     <p class="note">Выбор страны, срока и количества в Telegram-боте</p>
     <div class="actions"><a class="btn big" href="{BOT}?start=site">Открыть магазин</a><a class="btn ghost big" href="#catalog">Каталог услуг</a></div>
   </div></section>
 
   <section id="catalog"><div class="wrap">
     <h2>Каталог услуг</h2>
-    <p class="sub">Цены и описания те же, что в боте</p>
+    <p class="sub">Базовый перечень услуг. Полный каталог и технические параметры конкретных тарифов — в Telegram-боте до оплаты</p>
+    <p class="notice">Услуги предназначены исключительно для правомерных задач (разработка, тестирование, аналитика) и не предназначены для обхода установленных законом РФ ограничений доступа к информации.</p>
 {catalog()}
   </div></section>
 
@@ -198,7 +224,7 @@ fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json()
   if (!data) return;
   var shown = {};
   data.products.forEach(function (p) {
-    if (p.section === 'chatgpt' || p.section === 'google-ai' || p.section === 'perplexity' || p.section === 'grok' || p.section === 'antigravity' || /^(chatgpt|google-ai|perplexity|grok|antigravity)-/.test(p.id)) return;
+    if (p.section === 'chatgpt' || p.section === 'claude' || p.section === 'google-ai' || p.section === 'perplexity' || p.section === 'grok' || p.section === 'antigravity' || /^(chatgpt|claude|google-ai|perplexity|grok|antigravity)-/.test(p.id)) return;
     shown[p.id] = true;
     var card = document.getElementById(p.id);
     if (!card) {
@@ -235,7 +261,7 @@ fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json()
         chips.appendChild(sp);
       }
       var delivery = (p.delivery || '').trim().replace(/\\.+$/, '');
-      if (['proxy', 'proxy-isp', 'proxy-mobile', 'windows-11-pro'].indexOf(p.id) === -1) {
+      if (['proxy', 'proxy-isp', 'windows-11-pro'].indexOf(p.id) === -1) {
         delivery = !delivery ? 'вручную' : (/ручн/i.test(delivery) ? delivery : 'вручную, ' + delivery);
       }
       if (delivery) {
@@ -272,8 +298,12 @@ fetch('/pocket-shop/v1/catalog.json').then(function (r) { return r.ok ? r.json()
 }).catch(function () {});
 var source = new URLSearchParams(location.search).get('utm_source') || 'site';
 if (!/^[A-Za-z0-9_-]{1,40}$/.test(source)) source = 'site';
+function hasCookieConsent() {
+  try { return localStorage.getItem('fc_cookie_consent') === 'yes'; } catch (_) { return false; }
+}
 function shopEvent(event, options) {
-  var data = Object.assign({event: event, id: crypto.randomUUID(), source: source}, options || {});
+  if (!hasCookieConsent()) return Promise.resolve(null);
+  var data = Object.assign({event: event, id: crypto.randomUUID(), source: source, consent: true}, options || {});
   return fetch('/pocket-shop/v1/telemetry', {method: 'POST', credentials: 'same-origin',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)}).then(function (r) {
       return r.ok ? r.json() : null;
@@ -281,7 +311,7 @@ function shopEvent(event, options) {
 }
 var observedScreens = new WeakSet();
 function observeStoreScreens() {
-    if (!window.crypto || !crypto.randomUUID || !('IntersectionObserver' in window)) return;
+    if (!hasCookieConsent() || !window.crypto || !crypto.randomUUID || !('IntersectionObserver' in window)) return;
     var observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
         if (!entry.isIntersecting || entry.target.closest('[hidden]')) return;
@@ -299,10 +329,38 @@ function observeStoreScreens() {
       if (!observedScreens.has(el)) { observedScreens.add(el); observer.observe(el); }
     });
 }
+function initCookieBanner() {
+  var banner = document.getElementById('cookie-banner');
+  if (!banner) return;
+  var saved = null;
+  try { saved = localStorage.getItem('fc_cookie_consent'); } catch (_) {}
+  if (saved !== 'yes' && saved !== 'no') banner.hidden = false;
+  var accept = document.getElementById('cookie-accept');
+  var decline = document.getElementById('cookie-decline');
+  var settings = document.getElementById('cookie-settings');
+  if (accept) accept.addEventListener('click', function () {
+    try { localStorage.setItem('fc_cookie_consent', 'yes'); } catch (_) {}
+    banner.hidden = true;
+    if (window.crypto && crypto.randomUUID) { shopEvent('visit'); observeStoreScreens(); }
+  });
+  if (decline) decline.addEventListener('click', function () {
+    try { localStorage.setItem('fc_cookie_consent', 'no'); } catch (_) {}
+    banner.hidden = true;
+  });
+  if (settings) settings.addEventListener('click', function (e) {
+    e.preventDefault();
+    try { localStorage.removeItem('fc_cookie_consent'); } catch (_) {}
+    banner.hidden = false;
+  });
+}
+initCookieBanner();
 if (window.crypto && crypto.randomUUID) {
-  shopEvent('visit');
-  observeStoreScreens();
+  if (hasCookieConsent()) {
+    shopEvent('visit');
+    observeStoreScreens();
+  }
   document.addEventListener('click', function (event) {
+    if (!hasCookieConsent()) return;
     var link = event.target.closest('a');
     if (!link) return;
     if (link.getAttribute('href') === '#catalog') {
@@ -326,7 +384,7 @@ if (window.crypto && crypto.randomUUID) {
 </script>
 """
 
-WHY = (('Автовыдача и ручное оформление', 'ISP-прокси выдаются автоматически после оплаты, остальные товары и услуги оформляем вручную в чате бота.'),
+WHY = (('Автовыдача и ручное оформление', 'ISP-прокси выдаются автоматически после оплаты, остальные услуги оформляем вручную в чате бота.'),
        ('Понятные условия', 'Срок, цена, способ выдачи и технические условия указаны в карточке услуги. Условия возврата описаны отдельной страницей.'),
        ('Живая поддержка', 'Сообщение в чате бота сразу попадает в поддержку. Вопросы по заказу решаются там же.'))
 

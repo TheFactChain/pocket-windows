@@ -1,7 +1,7 @@
 # 02. Pocket Windows v1 (виртуальная Windows 11 на QEMU)
 
 ## Устройство и установка
-- Запускает Windows 11 (Tiny11) локально на ПК через переносимый QEMU 11.1.0 (WHPX) и скрытый Debian-шлюз (`sing-box` + fail-closed `nftables`). Вычисления идут на ПК пользователя, прокси обеспечивает сеть. Это **не VPS**.
+- Запускает гостевую Windows 11 локально на ПК через переносимый QEMU 11.1.0 (WHPX) и скрытый Debian-шлюз (`sing-box` + fail-closed `nftables`). Вычисления идут на ПК пользователя, прокси обеспечивает сеть. Это **не VPS**.
 - Полный архив `Pocket-Windows-<версия>.zip`: https://drive.google.com/drive/folders/1OnAncsF3BK5Mo6Vc245Z0D7sW1iBxKHD. Распаковать целиком Проводником в локальную папку и запускать `Launcher.exe`.
 - Требования: Windows 10 2004+ или Windows 11 x64, .NET Framework 4.8, виртуализация в BIOS/UEFI + Windows Hypervisor Platform; рекомендуется 16 ГБ ОЗУ (на 8 ГБ нужно закрывать браузер и лишние программы), ~18,1 ГБ на диске + минимум 5 ГБ свободно.
 

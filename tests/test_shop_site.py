@@ -16,11 +16,9 @@ def build_module():
 
 
 class SiteTests(unittest.TestCase):
-    def test_site_offers_claude_and_other_available_products(self):
+    def test_site_hides_third_party_brands_and_keeps_isp_proxy(self):
         html = build_module().render()
-        self.assertIn('Запрос на верификацию Claude (KYC)', html)
-        self.assertIn('buy_claude-kyc', html)
-        self.assertIn('250 ₽', html)
+        self.assertNotIn('buy_claude-kyc', html)
         self.assertNotIn('buy_claude-pro', html)
         self.assertNotIn('SessionKey', html)
         self.assertNotIn('подписки ChatGPT и Claude', html)
@@ -29,13 +27,17 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn('buy_windows-11-pro', html)
         self.assertNotIn('chatgpt.com/api/auth/session', html)
         self.assertIn("p.section === 'chatgpt'", html)
+        self.assertIn("p.section === 'claude'", html)
         self.assertIn("p.section === 'google-ai'", html)
         self.assertIn("p.section === 'perplexity'", html)
         self.assertIn("p.section === 'grok'", html)
         self.assertIn("p.section === 'antigravity'", html)
-        self.assertIn('/^(chatgpt|google-ai|perplexity|grok|antigravity)-/.test(p.id)', html)
+        self.assertIn('/^(chatgpt|claude|google-ai|perplexity|grok|antigravity)-/.test(p.id)', html)
         self.assertIn('buy_proxy', html)
-        self.assertIn('остальные товары и услуги выдаются вручную', html.lower())
+        self.assertIn('остальные услуги выдаются вручную', html.lower())
+        self.assertIn('fc_cookie_consent', html)
+        self.assertIn('id="cookie-banner"', html)
+        self.assertIn('href="/consent"', html)
         self.assertIn('data-f="chips"', html)
         self.assertIn('.product.other', html)
 
@@ -84,28 +86,31 @@ class SiteTests(unittest.TestCase):
 
     def test_documents_have_no_placeholders_or_dead_contacts(self):
         build = build_module()
-        for slug in ('offer', 'terms', 'refund', 'privacy'):
+        for slug in ('offer', 'terms', 'refund', 'privacy', 'consent'):
             text = build.document(slug)
             self.assertNotIn('[', text.split('<main')[-1], slug)  # unfilled template fields like [ДД.ММ.2026]
             self.assertNotIn('support@polove.ru', text, slug)  # no mailbox on the domain yet
             self.assertNotIn('Обязательный досудебный', text, slug)
             self.assertIn('t.me/benbadben', text, slug)
         privacy = build.document('privacy')
-        self.assertIn('OpenAI', privacy)
-        self.assertIn('трансграничная', privacy)
+        self.assertNotIn('OpenAI (США)', privacy)
+        self.assertIn('Трансграничная передача персональных данных Оператором не осуществляется', privacy)
+        self.assertIn('обезличивание', privacy)
+        consent = build.document('consent')
+        self.assertIn('ст. 9', consent)
+        self.assertIn('744515571568', consent)
 
     def test_document_dates_match_published_revisions(self):
         build = build_module()
-        for slug in ('offer', 'terms', 'refund'):
-            self.assertIn('Редакция от 23 ноября 2026 года.', build.document(slug))
-        privacy = build.document('privacy')
-        self.assertIn('Редакция от 23 ноября 2026 года.', privacy)
-        self.assertIn('factchain_visit', privacy)
-        for page in (SITE / 'privacy.html', SITE / 'privacy' / 'index.html'):
-            self.assertEqual(page.read_text(encoding='utf-8'), privacy)
+        for slug in ('offer', 'terms', 'refund', 'privacy', 'consent'):
+            expected = build.document(slug)
+            self.assertIn('Редакция от 28 ноября 2026 года.', expected)
+            for page in (SITE / (slug + '.html'), SITE / slug / 'index.html'):
+                self.assertEqual(page.read_text(encoding='utf-8'), expected)
+        self.assertIn('factchain_visit', build.document('privacy'))
 
     def test_documents_have_no_python_leftovers(self):
-        for page in (SITE / name for name in ('offer.html', 'terms.html', 'privacy.html', 'refund.html')):
+        for page in (SITE / name for name in ('offer.html', 'terms.html', 'privacy.html', 'refund.html', 'consent.html')):
             text = page.read_text(encoding='utf-8')
             self.assertNotIn("', '", text, page.name)
             self.assertNotIn("('", text.split('<main')[-1], page.name)

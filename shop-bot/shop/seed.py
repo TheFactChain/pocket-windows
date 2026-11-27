@@ -81,7 +81,7 @@ PRODUCTS = (
     dict(_PROXY, sku='proxy-isp', sort=31, title=ISP_TITLE, price_kop=99000, period='30 дней',
          tagline=ISP_TAGLINE, delivery=ISP_DELIVERY, steps=ISP_STEPS, notes=ISP_NOTES),
     dict(_PROXY, sku='proxy-mobile', sort=32, title='Proxy Мобильный для Pocket', price_kop=339000, extra_price_kop=259000, active=False,
-         tagline='Динамический мобильный IP реальных GSM операторов: серфинг без блокировок и капч, на 1 месяц.',
+         tagline='Динамический мобильный IP реальных GSM операторов для мобильных задач и тестирования, на 1 месяц.',
          notes=('Подходит для Pocket Windows и Pocket Android', 'Для нейросетей не подходит', 'Страна Чехия, ротация по ссылке и по времени', 'Скорость 5-40 Мбит/с, HTTPS и SOCKS5, трафик безлимитный',
                 'Управление по API и привязка по IP', 'Характеристики и способ ротации зависят от оператора',
                 'Дополнительные IP дешевле: 2 590 ₽') + WARN),

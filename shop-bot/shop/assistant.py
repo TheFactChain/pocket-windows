@@ -740,7 +740,38 @@ def context(conn, ticket_id):
     } for row in conn.execute(
         "SELECT id, sku, label, status, ends_at FROM proxies WHERE user_id=? AND status!='closed' ORDER BY ends_at DESC LIMIT 10",
         (ticket['user_id'],))]
-    result = _redact_value({
+    user_row = conn.execute('SELECT name, username, email, receipt_email FROM users WHERE id=?', (ticket['user_id'],)).fetchone()
+    known_pii = []
+    if user_row:
+        for field in ('username', 'email', 'receipt_email'):
+            val = (user_row[field] or '').strip()
+            if len(val) >= 3:
+                known_pii.append(val)
+                if '@' in val and len(val.split('@', 1)[0]) >= 3:
+                    known_pii.append(val.split('@', 1)[0])
+        name_val = (user_row['name'] or '').strip()
+        if len(name_val) >= 3:
+            known_pii.append(name_val)
+            known_pii.extend(w for w in name_val.split() if len(w) >= 4)
+    for ans_row in conn.execute("SELECT answer FROM orders WHERE user_id=? AND answer != '' ORDER BY created_at DESC LIMIT 5", (ticket['user_id'],)):
+        ans = (ans_row['answer'] or '').strip()
+        if len(ans) >= 4:
+            known_pii.append(ans)
+    pii_patterns = [re.compile(re.escape(lit), re.I) for lit in sorted(set(known_pii), key=len, reverse=True)]
+
+    def _scrub_known(value):
+        if isinstance(value, str):
+            out = value
+            for pat in pii_patterns:
+                out = pat.sub('[USER_DATA]', out)
+            return out
+        if isinstance(value, list):
+            return [_scrub_known(item) for item in value]
+        if isinstance(value, dict):
+            return {k: (v if k in ('id', 'sku', 'status', 'role', 'type', 'image_url') else _scrub_known(v)) for k, v in value.items()}
+        return value
+
+    result = _scrub_known(_redact_value({
         'ticket_id': ticket_id, 'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
         'attachments': attachments,
         'messages': messages, 'history': history[-4:], 'customer_memory': memory, 'owner_advice': advice,
@@ -751,7 +782,7 @@ def context(conn, ticket_id):
         'isp_queue': dict(isp_q) if isp_q else None,
         'user_proxies': user_proxies,
         'bot_turns': consecutive_bot_turns(conn, ticket_id),
-    })
+    }))
     # Keep the newest question and report within the runtime's request limit; full history remains in SQLite.
     for name, keep in (('history', 0), ('messages', 2), ('catalog', 1), ('reports', 1)):
         while len(result[name]) > keep and len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 450 * 1024:

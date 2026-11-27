@@ -1,15 +1,24 @@
 import { resolveWebNode } from "./helpers";
 
 const mount = document.getElementById("storefront-flow");
+const hasCookieConsent = () => {
+  try {
+    return localStorage.getItem("fc_cookie_consent") === "yes";
+  } catch {
+    return false;
+  }
+};
 const telemetry = (event, details = {}) =>
-  fetch("/pocket-shop/v1/telemetry", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ event, id: crypto.randomUUID(), ...details }),
-  })
-    .then((response) => (response.ok ? response.json() : {}))
-    .catch(() => ({}));
+  hasCookieConsent()
+    ? fetch("/pocket-shop/v1/telemetry", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event, id: crypto.randomUUID(), consent: true, ...details }),
+      })
+        .then((response) => (response.ok ? response.json() : {}))
+        .catch(() => ({}))
+    : Promise.resolve({});
 const read = (path) =>
   fetch("/pocket-shop/v1/" + path, { credentials: "same-origin" }).then(
     (response) => (response.ok ? response.json() : null),
