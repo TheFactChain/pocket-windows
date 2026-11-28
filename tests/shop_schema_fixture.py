@@ -1,5 +1,8 @@
 """Helpers for tests that move a seeded database back to its historical schema."""
 def remove_office_schema(conn):
+    for table, col in (('products', 'receipt_title'), ('products', 'site_visible'), ('orders', 'receipt_title')):
+        if any(row[1] == col for row in conn.execute(f'PRAGMA table_info({table})')):
+            conn.execute(f'ALTER TABLE {table} DROP COLUMN {col}')
     conn.execute('ALTER TABLE users DROP COLUMN receipt_email')
     conn.execute('ALTER TABLE orders DROP COLUMN receipt_email')
     conn.execute('DROP TABLE shop_refunds')

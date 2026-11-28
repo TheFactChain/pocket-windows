@@ -18,31 +18,20 @@ class ClaudeKycTests(unittest.TestCase):
         self.conn = db.connect(self.path)
         self.addCleanup(lambda: self.conn.close())
 
-    def test_new_catalog_is_a_separate_manual_service(self):
+    def test_claude_products_and_section_are_retired_from_sale(self):
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
         old = store.product(self.conn, 'claude-pro')
         item = store.product(self.conn, 'claude-kyc')
+        sec = self.conn.execute("SELECT active FROM sections WHERE key='claude'").fetchone()
         self.assertEqual(old['active'], 0)
-        self.assertEqual(item['price_kop'], 25000)
-        self.assertEqual(item['period_days'], 0)
-        self.assertEqual(item['period'], '')
-        self.assertIn('самостоятельно', item['steps'])
-        self.assertIn('возврат', item['notes'].lower())
+        self.assertEqual(item['active'], 0)
+        self.assertEqual(sec['active'], 0)
         self.assertNotIn('SessionKey', old['notes'])
         self.assertEqual(seed.TEXTS_VERSION, 4)
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         self.assertIsNone(store.create_order(self.conn, 7, 'claude-pro', 'site', NOW))
-        order = store.create_order(self.conn, 7, 'claude-kyc', 'site', NOW)
-        self.assertEqual(order['amount_kop'], 25000)
-        self.assertNotIn(order['sku'], seed.PROXY_KINDS)
-        self.assertNotEqual(order['sku'], seed.WINDOWS_PRO_SKU)
-        pid = store.new_payment(self.conn, order['id'], 'lava', NOW)
-        self.assertEqual(store.apply_result(self.conn, pid, 'success', 25000, 'RUB', NOW + 1).kind, 'paid')
-        self.assertEqual(store.order(self.conn, order['id'])['status'], store.PAID)
-        self.assertEqual(store.pending_activations(self.conn), [])
-        self.assertEqual(store.take(self.conn, order['id'], 99, NOW + 2)['status'], store.TAKEN)
-        self.assertEqual(store.deliver(self.conn, order['id'], NOW + 3)['status'], store.DELIVERED)
-        self.assertEqual(store.refund(self.conn, order['id'], NOW + 4)['status'], store.REFUNDED)
+        self.assertIsNone(store.create_order(self.conn, 7, 'claude-kyc', 'site', NOW))
+        self.assertEqual([p['id'] for p in store.catalog(self.conn, NOW)['products'] if p['section'] == 'claude'], [])
 
     def test_migration_retires_old_offer_without_changing_orders_or_payments(self):
         store.seed_products(self.conn, seed.PRODUCTS, NOW)
@@ -50,7 +39,7 @@ class ClaudeKycTests(unittest.TestCase):
                            section='claude', ask='Пришли SessionKey', needs='SessionKey',
                            details='Cookies', includes='Organization ID')
         store.run(self.conn, "UPDATE products SET steps='Открой Cookies', notes='Пришли SessionKey' WHERE sku='claude-pro'")
-        store.run(self.conn, "UPDATE sections SET blurb='Claude Pro на твой аккаунт.' WHERE key='claude'")
+        store.run(self.conn, "UPDATE sections SET active=1, blurb='Claude Pro на твой аккаунт.' WHERE key='claude'")
         store.upsert_user(self.conn, 7, 'buyer', 'Buyer', NOW)
         order = store.create_order(self.conn, 7, 'claude-pro', 'site', NOW)
         pid = store.new_payment(self.conn, order['id'], 'lava', NOW)
@@ -81,9 +70,11 @@ class ClaudeKycTests(unittest.TestCase):
             self.assertNotIn('SessionKey', old[field])
             self.assertNotIn('Cookies', old[field])
             self.assertNotIn('Organization ID', old[field])
+        before_order['receipt_title'] = ''
         self.assertEqual(dict(store.order(self.conn, order['id'])), before_order)
         self.assertEqual(dict(self.conn.execute('SELECT * FROM payments WHERE pid=?', (pid,)).fetchone()), before_payment)
         before_isp_order['title'] = 'Резидентские прокси, США, 30 дней'
+        before_isp_order['receipt_title'] = ''
         before_isp_profile['label'] = 'US, ISP'
         self.assertEqual(dict(store.order(self.conn, 'proxy-isp')), before_isp_order)
         self.assertEqual(dict(self.conn.execute("SELECT * FROM proxies WHERE sku='proxy-isp'").fetchone()), before_isp_profile)
@@ -91,7 +82,7 @@ class ClaudeKycTests(unittest.TestCase):
         self.assertIn(chr(183), self.conn.execute("SELECT label FROM proxies WHERE sku='proxy'").fetchone()[0])
         custom = store.product(self.conn, 'chatgpt-plus')
         self.assertEqual((custom['title'], custom['price_kop']), ('Мой ChatGPT', 123456))
-        self.assertEqual([p['id'] for p in store.catalog(self.conn, NOW)['products'] if p['section'] == 'claude'], ['claude-kyc'])
+        self.assertEqual([p['id'] for p in store.catalog(self.conn, NOW)['products'] if p['section'] == 'claude'], [])
         self.assertEqual(store.apply_result(self.conn, pid, 'success', 210000, 'RUB', NOW + 20).kind, 'paid')
 
 

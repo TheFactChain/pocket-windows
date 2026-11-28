@@ -184,8 +184,7 @@ class StoreTests(unittest.TestCase):
         store.run(self.conn, "UPDATE products SET active=0 WHERE sku LIKE 'proxy%'")
         groups = store.grouped(self.conn)
         self.assertEqual([(g['key'], [p['sku'] for p in g['items']]) for g in groups],
-                         [('chatgpt', ['chatgpt-plus', 'chatgpt-go']), ('claude', ['claude-pro', 'claude-kyc']),
-                          ('other', ['extra'])])
+                         [('chatgpt', ['chatgpt-plus', 'chatgpt-go']), ('other', ['extra'])])
 
     def test_unpaid_orders_are_not_kept_but_paid_ones_are(self):
         other = store.create_order(self.conn, 7, 'claude-pro', 'x', NOW + store.ORDER_TTL * 5)  # a second, later order stays pending

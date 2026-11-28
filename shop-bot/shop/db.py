@@ -78,10 +78,13 @@ CREATE TABLE tickets (
 );
 """
 
-VERSION = 27
+VERSION = 28
 
 # Each step runs once, in a transaction, on a database that is one version behind.
 MIGRATIONS = {
+    28: ["UPDATE products SET active=0, site_visible=0, description='Предложение снято с продажи.' WHERE sku='claude-kyc'",
+         "UPDATE products SET active=0, site_visible=0 WHERE sku='claude-pro'",
+         "UPDATE sections SET active=0 WHERE key='claude'"],
     27: ["ALTER TABLE products ADD COLUMN receipt_title TEXT NOT NULL DEFAULT ''",
          "ALTER TABLE products ADD COLUMN site_visible INTEGER NOT NULL DEFAULT 0",
          "ALTER TABLE orders ADD COLUMN receipt_title TEXT NOT NULL DEFAULT ''",

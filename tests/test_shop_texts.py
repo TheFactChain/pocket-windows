@@ -167,7 +167,7 @@ class SeedAndTextTests(unittest.TestCase):
         store.run(self.conn, "UPDATE products SET active=0 WHERE sku='windows-11-pro'")
         data = store.catalog(self.conn, NOW, 'https://x/v1')
         self.assertEqual(data['products'][0]['image_url'], 'https://x/v1/emoji/%s.png' % seed.LOGO['proxy'])
-        self.assertEqual([s['key'] for s in data['sections']], ['proxy', 'chatgpt', 'claude'], 'a section without visible products is left out')
+        self.assertEqual([s['key'] for s in data['sections']], ['proxy', 'chatgpt'], 'a section without visible products is left out')
 
     def test_dates_are_moscow_time(self):
         self.assertEqual(texts.date(1_700_000_000), '15.11.2023')  # 22:13 UTC on the 14th is already the 15th in Moscow

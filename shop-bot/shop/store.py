@@ -134,12 +134,12 @@ def seed_catalog(conn, sections, items, now, version=None):
         done = conn.execute("SELECT value FROM kv WHERE key='seed-texts'").fetchone()
         upgrade = int(done['value']) < version if done else True
         for section in sections:
-            fields = (section['title'], section['emoji'], section['logo'], section['blurb'], section['sort'], section['key'])
+            fields = (section['title'], section['emoji'], section['logo'], section['blurb'], section['sort'], int(section.get('active', 1)), section['key'])
             if upgrade:
-                conn.execute('INSERT INTO sections(title,emoji,logo,blurb,sort,key) VALUES (?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET '
+                conn.execute('INSERT INTO sections(title,emoji,logo,blurb,sort,active,key) VALUES (?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET '
                              'title=excluded.title,emoji=excluded.emoji,logo=excluded.logo,blurb=excluded.blurb,sort=excluded.sort', fields)
             else:
-                conn.execute('INSERT OR IGNORE INTO sections(title,emoji,logo,blurb,sort,key) VALUES (?,?,?,?,?,?)', fields)
+                conn.execute('INSERT OR IGNORE INTO sections(title,emoji,logo,blurb,sort,active,key) VALUES (?,?,?,?,?,?,?)', fields)
         for item in items:
             text = _seed_text(item)
             exists = conn.execute('SELECT 1 FROM products WHERE sku=?', (item['sku'],)).fetchone()

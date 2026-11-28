@@ -27,7 +27,7 @@ class CheckoutAcceptance(unittest.TestCase):
             store.seed_products(conn, seed.PRODUCTS, 1)
             store.upsert_user(conn, 7, '', '', 1)
             key = service.link_key('checkout-fixture')
-            sku = 'claude-kyc'
+            sku = 'chatgpt-plus'
             store.run(conn, "INSERT INTO ledger(user_id,delta_kop,kind,order_id,ts) VALUES (?,?,'bonus','fixture',?)", (7, 100, 1))
             now = int(time.time())
             item = store.product(conn, sku)
@@ -42,7 +42,7 @@ class CheckoutAcceptance(unittest.TestCase):
                 member_check=AsyncMock(return_value=True)
             ))) as client:
                 old = await client.get(legacy, allow_redirects=False)
-                self.assertEqual((302, 'https://t.me/storebot?start=checkout_claude-kyc'), (old.status, old.headers['Location']))
+                self.assertEqual((302, 'https://t.me/storebot?start=checkout_chatgpt-plus'), (old.status, old.headers['Location']))
                 self.assertEqual(204, (await client.head(link)).status)
                 self.assertEqual(204, (await client.get(link, headers={'Sec-Purpose': 'prefetch;prerender'})).status)
                 self.assertEqual(0, conn.execute('SELECT count(*) FROM orders').fetchone()[0])

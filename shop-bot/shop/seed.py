@@ -13,7 +13,7 @@ LOGO = {'chatgpt': '5246801734638002426', 'claude': '5417984549642601364', 'wind
 SECTIONS = (
     {'key': 'chatgpt', 'sort': 10, 'emoji': '🤖', 'logo': LOGO['chatgpt'], 'title': 'ChatGPT',
      'blurb': 'Сопровождение подключения тарифов Plus и Go на твой аккаунт.'},
-    {'key': 'claude', 'sort': 20, 'emoji': '🧠', 'logo': LOGO['claude'], 'title': 'Claude', 'blurb': 'Официальная проверка личности в Claude (KYC).'},
+    {'key': 'claude', 'sort': 20, 'emoji': '🧠', 'logo': LOGO['claude'], 'title': 'Claude', 'blurb': 'Предложения сняты с продажи.', 'active': False},
     {'key': 'proxy', 'sort': 0, 'emoji': '🔒', 'logo': LOGO['proxy'], 'title': 'ISP-прокси', 'blurb': 'Статические IP с выбором страны и готовыми профилями.'},
     {'key': 'windows', 'sort': 40, 'emoji': '🪟', 'logo': LOGO['windows'], 'title': 'Windows', 'blurb': 'Активация Windows 11 Pro за пару минут.'},
 )
@@ -64,7 +64,7 @@ PRODUCTS = (
      'notes': ('Не присылай данные для входа, токены, cookies или документы',)},
     {'sku': 'claude-kyc', 'sort': 21, 'section': 'claude', 'category': 'Нейросети', 'emoji': '🧠', 'logo': LOGO['claude'], 'icon': 'claude',
      'title': 'Запрос на верификацию Claude (KYC)', 'price_kop': 25000, 'period': '', 'period_days': 0,
-     'delivery': 'вручную в чате',
+     'delivery': 'вручную в чате', 'active': False,
      'ask': 'Опиши словами, что Claude показывает при попытке открыть проверку личности. Не присылай данные для входа, токены, cookies, документы или скриншоты с личными данными.',
      'tagline': 'Консультация по проверке личности в Claude: подскажем официальный порядок действий. Проверку проходишь сам.',
      'steps': ('После оплаты опиши словами, что Claude показывает при открытии проверки личности',
