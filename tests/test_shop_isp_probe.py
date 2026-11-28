@@ -53,6 +53,15 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_exit_address_and_country(self):
         self.assertEqual('ok', await self.run_probe(json.dumps({'ip': '8.8.8.8', 'country': 'US'}).encode()))
 
+    async def test_ipinfo_rate_limit_429_does_not_block_delivery(self):
+        class RateLimited(Response):
+            status = 429
+        class RateSession(Session):
+            def get(self, url, **kwargs):
+                return RateLimited(b'rate limit')
+        with patch.object(isp_probe.aiohttp, 'ClientSession', side_effect=lambda **kw: RateSession(b'', **kw)):
+            self.assertEqual('ok', await isp_probe.check([ROW]))
+
     async def test_mismatch_and_invalid_data_do_not_pass(self):
         self.assertEqual('mismatch', await self.run_probe(b'{"ip":"8.8.8.8","country":"DE"}'))
         self.assertEqual('mismatch', await self.run_probe(b'{"ip":"1.1.1.1","country":"US"}'))

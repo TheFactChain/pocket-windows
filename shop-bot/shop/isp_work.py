@@ -1,11 +1,15 @@
 """Reconcile one paid YouProxy operation at a time on the shop account."""
 import asyncio
 import json
+import os
 from decimal import Decimal
 
 from . import isp_probe, store, youproxy, youproxy_api
 
 REVIEW_AFTER = 60
+PROVISION_GRACE = 300  # YouProxy ISP provisioning normally takes 1-4 minutes; avoid false "needs review" alerts
+CUSTOMER_DELAY_AFTER = 300
+FAST_POLL_DELAYS = (4, 6, 8, 12, 15)
 CLOCK_MARGIN = 5
 TERM_MARGIN = 300
 
@@ -190,13 +194,21 @@ class IspDesk:
             return None
 
     async def alert_isp_wait(self, order, request=None):
-        if order['status'] in (store.PAID, store.TAKEN) and order['paid_at'] and self.now() - order['paid_at'] >= 180:
+        if order['status'] in (store.PAID, store.TAKEN) and order['paid_at'] and self.now() - order['paid_at'] >= CUSTOMER_DELAY_AFTER:
             await self.send_out('isp:customer-review:' + order['id'], 'text', {
                 'chat': order['user_id'], 'delivery_order': order['id'],
                 'text': 'Оплата заказа %s получена. Выдача задерживается. Сообщим здесь, когда подключение будет готово.' % order['id'],
             })
         immediate = request and (request['state'] == 'rejected' or request['needs_review'])
-        if not immediate and (not order['paid_at'] or self.now() - order['paid_at'] < REVIEW_AFTER):
+        normal_provisioning = (
+            order['status'] in (store.PAID, store.TAKEN)
+            and request is not None
+            and request['state'] == 'started'
+            and not request['needs_review']
+            and bool(request['order_number'] or request['exact_order_id'] or json.loads(request['targets'] or '{}'))
+        )
+        wait_limit = PROVISION_GRACE if normal_provisioning else REVIEW_AFTER
+        if not immediate and (not order['paid_at'] or self.now() - order['paid_at'] < wait_limit):
             return
         oid = order['id']
         renewal = store.is_renewal(order['source'])
@@ -319,6 +331,15 @@ class IspDesk:
                     await self.alert_isp_wait(order, request)
                     continue
                 ready = await self.reconcile_supplier_work(order, request)
+                if not ready and os.environ.get('SHOP_ISP_FAST_POLL', '0') == '1':
+                    for delay in FAST_POLL_DELAYS:
+                        live_req = await self.db(store.isp_request, oid)
+                        if not live_req or live_req['state'] != 'started' or live_req['needs_review']:
+                            break
+                        await asyncio.sleep(delay)
+                        ready = await self.reconcile_supplier_work(order, live_req)
+                        if ready:
+                            break
                 if ready and ready['status'] == store.DELIVERED:
                     await self.send_isp_result(ready)
                 elif await self.db(store.active_isp_request):

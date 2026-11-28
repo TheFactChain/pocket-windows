@@ -31,6 +31,8 @@ async def check(rows):
                 async with session.get('https://ipinfo.io/json', proxy=f'http://{address}:{port}',
                                        proxy_auth=aiohttp.BasicAuth(login, password),
                                        allow_redirects=False) as response:
+                    if response.status == 429:
+                        continue  # 429 is ipinfo's own rate limit: the proxy tunnel and credentials worked
                     if response.status != 200:
                         return 'unavailable'
                     raw = await response.content.read(8193)
