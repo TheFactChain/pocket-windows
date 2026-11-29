@@ -878,7 +878,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(supervisor.shared_notes(self.conn), [])
 
     async def test_proxy_check_ignores_stale_report_what_and_topic_link_handles_chat_ids(self):
-        ticket = self.linked()
+        ticket = tickets.by_id(self.conn, self.linked()['id'])
         self.shop.cfg['support_chat'] = -100987654
         self.assertEqual(self.shop.topic_link(ticket), 'https://t.me/c/987654/77')
         self.shop.cfg['support_chat'] = -987654
