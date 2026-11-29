@@ -33,16 +33,40 @@ class SupportRedesignTests(unittest.TestCase):
         good = inference_broker.prepare_request({
             'model': 'gpt-6.1-terra', 'stream': True, 'input': [],
             'tools': support_tools.TOOL_SCHEMAS,
+            'text': {
+                'format': {
+                    'type': 'json_schema',
+                    'name': 'support_customer_reply',
+                    'strict': True,
+                    'schema': {'type': 'object', 'properties': {'reply': {'type': 'string'}}, 'required': ['reply'], 'additionalProperties': False},
+                },
+            },
         })
-        self.assertEqual(len(good['tools']), 6)
+        self.assertEqual(len(good['tools']), 3)
+        self.assertEqual([t['name'] for t in good['tools']], ['check_my_proxies', 'inspect_report', 'web_search'])
         self.assertEqual(good['tool_choice'], 'auto')
+        self.assertEqual(good['text']['format']['type'], 'json_schema')
         for bad_tool in (
             [{'type': 'function', 'name': 'bash'}],
+            [{'type': 'function', 'name': 'search_kb'}],
+            [{'type': 'function', 'name': 'get_my_orders_and_terms'}],
+            [{'type': 'function', 'name': 'escalate_with_draft'}],
             [{'type': 'web_search_preview'}],
-            [{'type': 'function', 'name': 'check_my_proxies'}] * 8,
+            [{'type': 'function', 'name': 'check_my_proxies'}] * 5,
         ):
             with self.assertRaises(ValueError):
                 inference_broker.prepare_request({'model': 'gpt-6.1-terra', 'stream': True, 'tools': bad_tool})
+        for bad_text in (
+            {'format': {'type': 'text'}},
+            {'format': {'type': 'json_schema', 'name': 'bad name!', 'schema': {'type': 'object'}}},
+            {'format': {'type': 'json_schema', 'name': 'ok', 'schema': {'type': 'string'}}},
+            {'format': {'type': 'json_schema', 'name': 'ok', 'schema': {'type': 'object'}, 'extra': 1}},
+            {'extra': 1},
+        ):
+            with self.assertRaises(ValueError):
+                inference_broker.prepare_request({'model': 'gpt-6.1-terra', 'stream': True, 'text': bad_text})
+        broker_src = (ROOT / 'support' / 'inference_broker.py').read_text(encoding='utf-8')
+        self.assertIn('asyncio.Semaphore(2)', broker_src)
 
     def test_web_search_query_scrubs_pii_and_secrets(self):
         q = support_tools.scrub_query('user@mail.ru @nick 192.168.1.5 +7 904 970-33-37 order 01ef3a26 sk-ant-sid01-abc error 0x80370102')
@@ -56,12 +80,39 @@ class SupportRedesignTests(unittest.TestCase):
     def test_extract_json_object_handles_fences_and_prose(self):
         self.assertEqual(broker_client.extract_json_object('```json\n{"reply":"ok","scope":"support"}\n```')['reply'], 'ok')
         self.assertEqual(broker_client.extract_json_object('Ответ:\n{"reply":"да","scope":"support"}\nГотово.')['reply'], 'да')
+        self.assertEqual(broker_client.extract_json_object('{"reply":"Конфиг {\\"host\\":\\"1.2.3.4\\"} ок","scope":"support"}')['scope'], 'support')
         broken = 'Абзац 1.\n\nАбзац 2?","scope":"support","bug":null,"attention":null,"resolved":false,"memory":"ok","escalate":false,"escalate_reason":""}'
         parsed = broker_client.extract_json_object(broken)
         self.assertEqual(parsed['reply'], 'Абзац 1.\n\nАбзац 2?')
         self.assertEqual(parsed['scope'], 'support')
+        # Inner {...} inside broken or truncated outer JSON must NOT hijack parsing.
+        for hijacked in (
+            '{"reply":"Вставь {"host":"1.2.3.4"} сюда","scope":"support"}',
+            '{"reply":"Обрезано {"scope":"support","reply":"hijack"} без конца',
+            'Ответ:\n{"reply":"Сломано {"a":1} тут","scope":"support"}',
+            'Текст с {"a":1} внутри","scope":"support","escalate":false}',
+        ):
+            with self.subTest(hijacked=hijacked):
+                with self.assertRaises(ValueError):
+                    broker_client.extract_json_object(hijacked)
         with self.assertRaises(ValueError):
             assistant.validate_answer({'scope': 'support', 'bug': None, 'reply': broken}, {'reports': []})
+
+    def test_run_responses_loop_retries_once_without_text_on_4xx(self):
+        from unittest.mock import patch
+        seen_payloads = []
+        def fake_post(payload, key, timeout=135):
+            seen_payloads.append(json.loads(json.dumps(payload)))
+            if 'text' in payload:
+                raise broker_client.BrokerHTTPError(400, 'unsupported text.format')
+            return '{"reply":"ok","scope":"support"}', []
+        fmt = {'format': {'type': 'json_schema', 'name': 'test_schema', 'strict': True, 'schema': {'type': 'object'}}}
+        with patch.object(broker_client, '_post_stream', side_effect=fake_post):
+            out = broker_client.run_responses_loop('gpt-6.2-sol', 'sys', 'hi', 'key', text_format=fmt)
+        self.assertIn('"ok"', out)
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertIn('text', seen_payloads[0])
+        self.assertNotIn('text', seen_payloads[1])
 
     def test_zip_report_ingestion_extracts_logs_and_blocks_traversal(self):
         ticket, _ = tickets.for_message(self.conn, 10, 'ZIP test', NOW)
@@ -96,14 +147,22 @@ class SupportRedesignTests(unittest.TestCase):
     def test_isp_naming_and_abuse_handoff_and_tools_dispatch(self):
         self.assertEqual(texts.PX_KIND['proxy-isp'], 'ISP-прокси')
         self.assertTrue(assistant.requires_human('контора пидорасов где мой прокси'))
-        state = {'tools_called': [], 'escalated': False, 'escalate_reason': '', 'draft_reply': ''}
-        res = support_tools.execute_tool('search_kb', {'module': 'v2'}, {}, ROOT / 'support' / 'kb', state)
-        self.assertIn('PocketSetup.exe', res['text'])
-        res2 = support_tools.execute_tool('escalate_with_draft', {'reason': 'Спор по прокси', 'draft_reply': 'Ответ'}, {}, ROOT / 'support' / 'kb', state)
-        self.assertTrue(res2['ok'])
-        self.assertTrue(state['escalated'])
-        with self.assertRaises(ValueError):
-            support_tools.execute_tool('shell', {}, {}, ROOT / 'support' / 'kb', state)
+        state = {'tools_called': []}
+        ctx = {
+            'reports': [
+                {'report_id': 'rep1', 'release_id': '2026.11.11.1', 'received_at': 1700000100,
+                 'logs': [{'source': 'digest.txt', 'text': 'err1'}, {'source': 'a.log', 'text': 'err2'}, {'source': 'b.log', 'text': 'err3'}]},
+                {'report_id': 'rep2', 'release_id': '2026.11.12.1', 'received_at': 1700000200,
+                 'logs': [{'source': 'digest.txt', 'text': 'err4'}]},
+            ],
+        }
+        res = support_tools.execute_tool('inspect_report', {'query': 'err'}, ctx, ROOT / 'support' / 'kb', state)
+        self.assertEqual(len(res['matches']), 3)
+        self.assertEqual(res['matches'][0]['received_at'], 1700000100)
+        self.assertTrue(all(m['report_id'] == 'rep1' for m in res['matches']))
+        for removed in ('search_kb', 'get_my_orders_and_terms', 'escalate_with_draft', 'shell'):
+            with self.assertRaises(ValueError):
+                support_tools.execute_tool(removed, {}, ctx, ROOT / 'support' / 'kb', state)
 
     def test_stale_bot_turns_reset_and_paragraphs_and_quiet_pxr_preserved(self):
         import ast

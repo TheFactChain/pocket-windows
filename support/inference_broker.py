@@ -1,6 +1,8 @@
 """A new support-only broker. Existing Hermes services/configuration are never changed."""
 import hmac
+import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -14,15 +16,36 @@ MODELS = {'gpt-6.1-terra', 'gpt-6.2-sol'}
 UPSTREAM = 'https://chatgpt.com/backend-api/codex/responses'
 ALLOWED_TOOLS = {
     'check_my_proxies',
-    'get_my_orders_and_terms',
     'inspect_report',
-    'search_kb',
     'web_search',
-    'escalate_with_draft',
 }
+TOP_KEYS = {'model', 'stream', 'instructions', 'input', 'tools', 'tool_choice', 'reasoning', 'store', 'text'}
+_SCHEMA_NAME = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 
 
-TOP_KEYS = {'model', 'stream', 'instructions', 'input', 'tools', 'tool_choice', 'reasoning', 'store'}
+def _validate_text_format(raw_text):
+    if not isinstance(raw_text, dict) or set(raw_text) != {'format'}:
+        raise ValueError('invalid text config')
+    fmt = raw_text.get('format')
+    if not isinstance(fmt, dict) or not set(fmt).issubset({'type', 'name', 'schema', 'strict', 'description'}):
+        raise ValueError('invalid text.format')
+    if fmt.get('type') != 'json_schema':
+        raise ValueError('only json_schema text.format is allowed')
+    name = fmt.get('name')
+    schema = fmt.get('schema')
+    strict = fmt.get('strict', True)
+    if (not isinstance(name, str) or not _SCHEMA_NAME.fullmatch(name)
+            or not isinstance(schema, dict) or schema.get('type') != 'object'
+            or type(strict) is not bool):
+        raise ValueError('invalid json_schema definition')
+    if len(json.dumps(schema, ensure_ascii=False).encode('utf-8')) > 16384:
+        raise ValueError('json_schema too large')
+    clean_fmt = {'type': 'json_schema', 'name': name, 'schema': schema, 'strict': strict}
+    if 'description' in fmt:
+        if not isinstance(fmt['description'], str) or len(fmt['description']) > 300:
+            raise ValueError('invalid json_schema description')
+        clean_fmt['description'] = fmt['description']
+    return {'format': clean_fmt}
 
 
 def prepare_request(body):
@@ -48,6 +71,8 @@ def prepare_request(body):
     clean['store'] = False
     clean['reasoning'] = {'effort': 'medium'}
     clean.setdefault('instructions', 'Answer the support request.')
+    if 'text' in body and body['text'] is not None:
+        clean['text'] = _validate_text_format(body['text'])
     if checked_tools:
         clean['tools'] = checked_tools
         clean['tool_choice'] = 'auto'
@@ -56,12 +81,11 @@ def prepare_request(body):
 
 def make_app(key):
     import asyncio
-    import json
     import aiohttp
     from aiohttp import web
     from hermes_cli.auth import resolve_codex_runtime_credentials
     from agent.codex_headers import codex_cloudflare_headers
-    slots = asyncio.Semaphore(1)
+    slots = asyncio.Semaphore(2)
 
     async def forward(request):
         if not key or not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + key):
@@ -81,6 +105,8 @@ def make_app(key):
                     async with session.post(UPSTREAM, json=body, headers=headers, allow_redirects=False) as response:
                         if response.status != 200:
                             print('support upstream HTTP %d' % response.status, flush=True)
+                            if 400 <= response.status < 500 and response.status not in (401, 403, 429):
+                                return web.Response(status=response.status, text='upstream rejected request')
                             return web.Response(status=502, text='model unavailable')
                         stream = web.StreamResponse(headers={'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store'})
                         await stream.prepare(request)

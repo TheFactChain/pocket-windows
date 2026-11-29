@@ -4,14 +4,25 @@ import json
 import time
 
 
+_PROTOCOL_KEYS = {'reply', 'scope', 'problem', 'question', 'general', 'advice'}
+
+
+class BrokerHTTPError(RuntimeError):
+    def __init__(self, status, detail=''):
+        super().__init__('inference broker HTTP %d: %s' % (status, detail))
+        self.status = status
+        self.detail = detail
+
+
 def extract_json_object(text):
-    """Parse a JSON object robustly even if wrapped in markdown fences, raw newlines, or missing opening prefix."""
+    """Parse a top-level JSON object robustly without letting inner {...} inside reply hijack parsing."""
     if not isinstance(text, str):
         raise ValueError('missing model text')
     cleaned = text.strip()
     if cleaned.startswith('```'):
         cleaned = cleaned.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
-    for candidate in (cleaned, ('{"reply":"' + cleaned) if (not cleaned.startswith('{') and cleaned.endswith('}') and '"scope":' in cleaned) else ''):
+    prefix_missing = not cleaned.startswith('{') and cleaned.endswith('}') and '"scope":' in cleaned
+    for candidate in (cleaned, ('{"reply":"' + cleaned) if prefix_missing else ''):
         if not candidate:
             continue
         for strict in (True, False):
@@ -23,14 +34,35 @@ def extract_json_object(text):
                 pass
     for strict in (True, False):
         decoder = json.JSONDecoder(strict=strict)
-        for idx, ch in enumerate(cleaned):
+        candidates = []
+        depth = 0
+        idx = 0
+        n = len(cleaned)
+        while idx < n:
+            ch = cleaned[idx]
             if ch == '{':
-                try:
-                    obj, _ = decoder.raw_decode(cleaned, idx)
-                    if isinstance(obj, dict):
-                        return obj
-                except ValueError:
-                    continue
+                if depth == 0:
+                    try:
+                        obj, end = decoder.raw_decode(cleaned, idx)
+                        if isinstance(obj, dict):
+                            candidates.append(obj)
+                            idx = end
+                            continue
+                    except ValueError:
+                        pass
+                depth += 1
+            elif ch == '}':
+                if depth > 0:
+                    depth -= 1
+            idx += 1
+        if candidates:
+            if '"scope":' in cleaned:
+                candidates = [c for c in candidates if 'scope' in c]
+            proto = [c for c in candidates if _PROTOCOL_KEYS.intersection(c)]
+            if proto:
+                return proto[0]
+            if len(candidates) == 1:
+                return candidates[0]
     raise ValueError('model did not return a JSON object')
 
 
@@ -46,7 +78,7 @@ def _post_stream(payload, inference_key, timeout=135):
         resp = conn.getresponse()
         if resp.status != 200:
             detail = resp.read(512).decode('utf-8', errors='replace')
-            raise RuntimeError('inference broker HTTP %d: %s' % (resp.status, detail))
+            raise BrokerHTTPError(resp.status, detail)
         text_chunks = []
         completed_output = None
         buf = b''
@@ -66,7 +98,8 @@ def _post_stream(payload, inference_key, timeout=135):
                 return
             etype = ev.get('type', '')
             if etype in ('error', 'response.failed', 'response.incomplete'):
-                raise RuntimeError('upstream stream failed: ' + etype)
+                err_info = ev.get('error') or (ev.get('response') or {}).get('error') or ''
+                raise RuntimeError('upstream stream failed: %s %s' % (etype, str(err_info)[:240]))
             if etype == 'response.output_text.delta' and isinstance(ev.get('delta'), str):
                 text_chunks.append(ev['delta'])
             elif etype == 'response.completed' and isinstance(ev.get('response'), dict):
@@ -102,7 +135,14 @@ def _post_stream(payload, inference_key, timeout=135):
         conn.close()
 
 
-def run_responses_loop(model, instructions, user_content, inference_key, tools=None, tool_executor=None, max_rounds=4):
+def _is_text_format_rejection(err):
+    if isinstance(err, BrokerHTTPError):
+        return 400 <= err.status < 500
+    msg = str(err).lower()
+    return any(tok in msg for tok in ('text.format', 'json_schema', 'response_format', 'unsupported parameter'))
+
+
+def run_responses_loop(model, instructions, user_content, inference_key, tools=None, tool_executor=None, max_rounds=4, text_format=None):
     """Run up to max_rounds of Responses API calls with strict read-only tool execution."""
     if isinstance(user_content, list):
         conv_input = [{'role': 'user', 'content': [
@@ -112,6 +152,11 @@ def run_responses_loop(model, instructions, user_content, inference_key, tools=N
         ]}]
     else:
         conv_input = [{'role': 'user', 'content': [{'type': 'input_text', 'text': str(user_content)}]}]
+
+    text_cfg = None
+    if isinstance(text_format, dict):
+        text_cfg = {'format': text_format} if text_format.get('type') == 'json_schema' else text_format
+    use_text_format = text_cfg is not None
 
     deadline = time.monotonic() + 128.0
     text = ''
@@ -125,9 +170,20 @@ def run_responses_loop(model, instructions, user_content, inference_key, tools=N
             'instructions': instructions,
             'input': conv_input,
         }
+        if use_text_format:
+            payload['text'] = text_cfg
         if tools and round_idx < max_rounds - 1:
             payload['tools'] = tools
-        text, calls = _post_stream(payload, inference_key, timeout=remaining)
+        try:
+            text, calls = _post_stream(payload, inference_key, timeout=remaining)
+        except RuntimeError as err:
+            if use_text_format and _is_text_format_rejection(err):
+                use_text_format = False
+                payload.pop('text', None)
+                remaining = max(10.0, deadline - time.monotonic())
+                text, calls = _post_stream(payload, inference_key, timeout=remaining)
+            else:
+                raise
         if not calls or tool_executor is None:
             return text
         for call in calls:

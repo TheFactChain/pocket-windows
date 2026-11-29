@@ -75,7 +75,7 @@ class SupervisorStoreTests(unittest.TestCase):
         key = self.queue('Сначала ответь покупателю. Для всех: ' + FACT)
         supervisor.claim_learning(self.conn, NOW)
         note = supervisor.finish_learning(self.conn, key, self.proposal(), NOW + 1)
-        self.assertEqual(note, {'topic': 'network', 'text': FACT, 'confirmed_at': NOW + 1})
+        self.assertEqual(note, {'id': supervisor.note_id(FACT), 'topic': 'network', 'text': FACT, 'confirmed_at': NOW + 1})
         self.assertIsNone(supervisor.finish_learning(self.conn, key, self.proposal(), NOW + 2))
         other = self.queue(source='owner:2')
         supervisor.claim_learning(self.conn, NOW + 3)
@@ -151,6 +151,41 @@ class SupervisorStoreTests(unittest.TestCase):
         self.assertEqual(len(history), 12)
         self.assertEqual(history[-1]['text'], 'Личное сообщение 14')
         self.assertEqual(history[-1]['role'], 'user')
+        self.assertEqual(supervisor.shared_notes(self.conn), [])
+
+    def test_topics_and_widened_public_facts_and_delete_note(self):
+        self.assertEqual(supervisor.TOPICS, ('network', 'product', 'launch', 'payment', 'policy', 'settings', 'shop'))
+        cases = [
+            ('product', 'Подписка Grok Premium оформляется вручную в этом чате.'),
+            ('product', 'Подписка Perplexity Pro выдаётся на личный аккаунт.'),
+            ('product', 'Тариф Antigravity активируется вручную после оплаты.'),
+            ('launch', 'Pocket Android работает через рабочий профиль на Android 10+.'),
+            ('network', 'Профили Happ подключаются по ссылке после оплаты.'),
+            ('policy', 'По публичной оферте возврат оформляется после проверки.'),
+            ('payment', 'Возврат на баланс бота выполняется быстрее банковского.'),
+        ]
+        saved = []
+        for idx, (topic, text) in enumerate(cases):
+            key = self.queue(text, 'wide:%d' % idx)
+            supervisor.claim_learning(self.conn, NOW + idx)
+            note = supervisor.finish_learning(self.conn, key, self.proposal(text, topic=topic), NOW + idx + 1)
+            self.assertIsNotNone(note, (topic, text))
+            self.assertEqual(note['id'], supervisor.note_id(text))
+            saved.append(note)
+        self.assertEqual(len(supervisor.shared_notes(self.conn)), len(cases))
+        removed = supervisor.delete_note(self.conn, saved[0]['id'])
+        self.assertEqual(removed, saved[0])
+        self.assertIsNone(supervisor.delete_note(self.conn, saved[0]['id']))
+        self.assertNotIn(saved[0]['id'], [n['id'] for n in supervisor.shared_notes(self.conn)])
+
+    def test_legacy_notes_without_id_get_stable_id_and_can_be_deleted(self):
+        legacy = [{'topic': 'network', 'text': FACT, 'confirmed_at': NOW}]
+        self.conn.execute("INSERT INTO kv(key,value) VALUES ('support-shared-notes', ?)", (json.dumps(legacy, ensure_ascii=False),))
+        self.conn.commit()
+        notes = supervisor.shared_notes(self.conn)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]['id'], supervisor.note_id(FACT))
+        self.assertIsNotNone(supervisor.delete_note(self.conn, notes[0]['id']))
         self.assertEqual(supervisor.shared_notes(self.conn), [])
 
 

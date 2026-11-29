@@ -198,6 +198,35 @@ class SeedAndTextTests(unittest.TestCase):
         self.assertNotIn('Windows', texts.BOT_SHORT)
         self.assertLessEqual(len(texts.BOT_SHORT), 120)
 
+    def test_owner_card_is_backward_compatible_and_shows_rich_context(self):
+        minimal = texts.owner_card('Иван Петров', {'problem': 'Не открывается сайт.', 'question': 'Что ответить?'})
+        self.assertIn('Иван Петров', minimal)
+        self.assertIn('Не открывается сайт.', minimal)
+        self.assertTrue(minimal.endswith('Что ответить?'))
+
+        rich = texts.owner_card(
+            'Иван <tag>',
+            {
+                'problem': 'Файлы не открываются.',
+                'found': [{'source': 'logs/host.log', 'quote': 'NullReferenceException <err>', 'meaning': 'падение помощника'}],
+                'question': 'Откатываем или ждём фикс?',
+                'options': ['Откатить версию.', 'Ждать исправления.'],
+            },
+            ticket_id=42,
+            link='https://t.me/c/12345/77',
+            facts='Заказ abcd1234 (ISP-прокси, delivered, 990 ₽)',
+            kind='bug',
+        )
+        self.assertIn('🐛 Баг', rich)
+        self.assertIn('<a href="https://t.me/c/12345/77">#42</a>', rich)
+        self.assertIn('Иван &lt;tag&gt;', rich)
+        self.assertIn('Заказ abcd1234', rich)
+        self.assertIn('logs/host.log', rich)
+        self.assertIn('NullReferenceException &lt;err&gt;', rich)
+        self.assertIn('1. Откатить версию.', rich)
+        self.assertIn('2. Ждать исправления.', rich)
+        self.assertNotIn('<tag>', rich)
+
 
 class MigrationTests(unittest.TestCase):
     def test_a_version_1_database_is_upgraded_without_losing_data(self):

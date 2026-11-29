@@ -171,7 +171,7 @@ def _update_customer(conn, job, text, now):
     if changed:
         conn.execute('INSERT INTO support_jobs(ticket_id,revision,due_at) VALUES (?,1,?) '
                      'ON CONFLICT(ticket_id) DO UPDATE SET revision=revision+1,due_at=excluded.due_at,lease_until=0,attempts=0',
-                     (job['ticket_id'], now + 1))
+                     (job['ticket_id'], now + 3))
 
 
 def finish(conn, key, now):
@@ -214,9 +214,33 @@ def failed(conn, key, now):
         return job['status'] == 'error'
 
 
-def attachments(conn, ticket_id):
-    rows = conn.execute("SELECT value FROM kv WHERE key LIKE 'support-media-job:%' AND json_extract(value,'$.ticket_id')=? "
-                        "AND json_extract(value,'$.status')='done' AND json_extract(value,'$.owner_request') IS NULL "
-                        "AND json_extract(value,'$.result.image_url') IS NOT NULL ORDER BY json_extract(value,'$.message_id') DESC LIMIT 2", (ticket_id,)).fetchall()
+def attachments(conn, ticket_id, through_message_id=None):
+    if through_message_id:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM support_messages WHERE ticket_id=? AND id<? "
+            "AND role IN ('assistant','human') AND source_key NOT LIKE 'assistant:consultation:%'",
+            (ticket_id, through_message_id)).fetchone()
+        after_id = row[0] if row else 0
+        rows = conn.execute(
+            "SELECT value FROM kv WHERE key LIKE 'support-media-job:%' AND json_extract(value,'$.ticket_id')=? "
+            "AND json_extract(value,'$.status')='done' AND json_extract(value,'$.owner_request') IS NULL "
+            "AND json_extract(value,'$.result.image_url') IS NOT NULL "
+            "AND COALESCE(json_extract(value,'$.message_id'), 0)>? "
+            "AND COALESCE(json_extract(value,'$.message_id'), 0)<=? "
+            "ORDER BY json_extract(value,'$.message_id') DESC LIMIT 2",
+            (ticket_id, after_id, through_message_id)).fetchall()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM support_messages WHERE ticket_id=? "
+            "AND role IN ('assistant','human') AND source_key NOT LIKE 'assistant:consultation:%'",
+            (ticket_id,)).fetchone()
+        after_id = row[0] if row else 0
+        rows = conn.execute(
+            "SELECT value FROM kv WHERE key LIKE 'support-media-job:%' AND json_extract(value,'$.ticket_id')=? "
+            "AND json_extract(value,'$.status')='done' AND json_extract(value,'$.owner_request') IS NULL "
+            "AND json_extract(value,'$.result.image_url') IS NOT NULL "
+            "AND COALESCE(json_extract(value,'$.message_id'), 0)>? "
+            "ORDER BY json_extract(value,'$.message_id') DESC LIMIT 2",
+            (ticket_id, after_id)).fetchall()
     return [{'message_id': job['message_id'], 'source_key': job['source_key'], 'kind': 'image', 'image_url': job['result']['image_url']}
             for job in (json.loads(row['value']) for row in reversed(rows))]

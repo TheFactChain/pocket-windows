@@ -46,6 +46,8 @@ def _mask_ip(match):
     parts = ip.split('.')
     if any(int(p) > 255 for p in parts):
         return ip
+    if parts[:3] == ['192', '168', '234']:
+        return ip
     return '[IP_ADDR]'
 
 
@@ -105,57 +107,83 @@ def strip_upstream_images(items):
     return walk(items), removed
 
 
-def pseudonymize_context(context, known_pii=()):
+def pseudonymize_context(context, known_pii=(), vault=None):
     """Replace stable order/report/proxy/agent identifiers with ephemeral tokens and scrub PII."""
-    vault = {}
+    vault = {} if vault is None else vault
     rev = {}
+    for token, real in vault.items():
+        if '-' in token:
+            rev[(token.split('-', 1)[0], str(real))] = token
 
     def tok(prefix, real):
         if real is None or real == '':
             return real
         key = (prefix, str(real))
         if key not in rev:
-            token = '%s-%d' % (prefix, sum(1 for k in rev if k[0] == prefix) + 1)
+            used = [int(t.split('-', 1)[1]) for t in vault if t.startswith(prefix + '-') and t.split('-', 1)[1].isdigit()]
+            token = '%s-%d' % (prefix, (max(used) + 1) if used else 1)
             rev[key] = token
             vault[token] = str(real)
         return rev[key]
 
-    clean = scrub_json(context, known_pii)
-    if isinstance(clean, dict):
-        if isinstance(clean.get('agent'), dict) and clean['agent'].get('id'):
-            clean['agent'] = dict(clean['agent'], id=str(uuid.uuid4()))
-        for order in clean.get('orders') or ():
+    def _tokenize_struct(node):
+        if not isinstance(node, dict):
+            return
+        if isinstance(node.get('agent'), dict) and node['agent'].get('id'):
+            node['agent'] = dict(node['agent'], id=str(uuid.uuid4()))
+        for order in node.get('orders') or ():
             if isinstance(order, dict) and order.get('id'):
                 order['id'] = tok('ORD', order['id'])
-        if isinstance(clean.get('support_order'), dict) and clean['support_order'].get('id'):
-            clean['support_order']['id'] = tok('ORD', clean['support_order']['id'])
-        if isinstance(clean.get('isp_queue'), dict) and clean['isp_queue'].get('order_id'):
-            clean['isp_queue']['order_id'] = tok('ORD', clean['isp_queue']['order_id'])
-        for px in clean.get('user_proxies') or ():
+        if isinstance(node.get('support_order'), dict) and node['support_order'].get('id'):
+            node['support_order']['id'] = tok('ORD', node['support_order']['id'])
+        if isinstance(node.get('isp_queue'), dict) and node['isp_queue'].get('order_id'):
+            node['isp_queue']['order_id'] = tok('ORD', node['isp_queue']['order_id'])
+        for px in node.get('user_proxies') or ():
             if isinstance(px, dict):
                 if px.get('id') is not None:
                     px['id'] = tok('PRX', px['id'])
-                px.pop('label', None)
-        for rep in clean.get('reports') or ():
+                if px.get('order_id'):
+                    px['order_id'] = tok('ORD', px['order_id'])
+        for rep in node.get('reports') or ():
             if isinstance(rep, dict) and rep.get('report_id'):
                 rep['report_id'] = tok('REP', rep['report_id'])
-        if vault:
-            # Also replace real order/report IDs that may appear inside messages/history.
-            literals = sorted(((real, token) for (_, real), token in rev.items() if len(real) >= 6),
-                              key=lambda pair: len(pair[0]), reverse=True)
-            if literals:
-                def sub_ids(node):
-                    if isinstance(node, str):
-                        s = node
-                        for real, token in literals:
-                            s = s.replace(real, token)
-                        return s
-                    if isinstance(node, list):
-                        return [sub_ids(x) for x in node]
-                    if isinstance(node, dict):
-                        return {k: sub_ids(v) for k, v in node.items()}
-                    return node
-                clean = sub_ids(clean)
+        for match in node.get('matches') or ():
+            if isinstance(match, dict) and match.get('report_id'):
+                match['report_id'] = tok('REP', match['report_id'])
+        for addr in node.get('addresses') or ():
+            if isinstance(addr, dict):
+                if addr.get('id') is not None:
+                    addr['id'] = tok('PRX', addr['id'])
+                if addr.get('proxy_id') is not None:
+                    addr['proxy_id'] = tok('PRX', addr['proxy_id'])
+                if addr.get('order_id'):
+                    addr['order_id'] = tok('ORD', addr['order_id'])
+        if node.get('order_id'):
+            node['order_id'] = tok('ORD', node['order_id'])
+        if node.get('report_id'):
+            node['report_id'] = tok('REP', node['report_id'])
+        if isinstance(node.get('case'), dict):
+            _tokenize_struct(node['case'])
+
+    clean = scrub_json(context, known_pii)
+    _tokenize_struct(clean)
+    if vault:
+        # Also replace real order/report IDs that may appear inside messages/history/tool outputs.
+        literals = sorted(((real, token) for (_, real), token in rev.items() if len(real) >= 6),
+                          key=lambda pair: len(pair[0]), reverse=True)
+        if literals:
+            def sub_ids(node):
+                if isinstance(node, str):
+                    s = node
+                    for real, token in literals:
+                        s = s.replace(real, token)
+                    return s
+                if isinstance(node, list):
+                    return [sub_ids(x) for x in node]
+                if isinstance(node, dict):
+                    return {k: sub_ids(v) for k, v in node.items()}
+                return node
+            clean = sub_ids(clean)
     return clean, vault
 
 
@@ -164,6 +192,6 @@ def detokenize_text(text, vault):
         return text
     out = text
     for token in sorted(vault, key=len, reverse=True):
-        if token.startswith(('ORD-', 'REP-')):
+        if token.startswith(('ORD-', 'REP-', 'PRX-')):
             out = out.replace(token, vault[token])
     return out

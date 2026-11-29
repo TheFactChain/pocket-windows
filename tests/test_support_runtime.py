@@ -27,20 +27,29 @@ def answer(**changes):
 
 
 class SupportRuntimeTests(unittest.TestCase):
-    def test_supervisor_lesson_accepts_only_the_expected_schema(self):
+    def test_supervisor_drops_dead_lesson_and_supports_unified_topics_and_compact_prompt(self):
         results = []
+        captured_systems = []
         class Agent:
             tools = []
             def __init__(self, **kw): pass
             def run_conversation(self, prompt, system_message=None):
+                captured_systems.append(system_message)
                 return {'final_response': json.dumps(results[-1])}
             def close(self): pass
 
-        context = {'purpose': 'lesson', 'agent': {'id': 'be6b7915-f7c4-4da9-9b44-10e1d69ee0db', 'role': 'supervisor'}}
-        lesson = {'general': True, 'topic': 'network', 'text': 'Проверь подключение.'}
-        results.append(lesson)
-        self.assertEqual(runtime.supervise(context, '', 'key', Agent), lesson)
-        for invalid in (dict(lesson, topic='other'), dict(lesson, general='yes'), dict(lesson, text='x' * 351)):
+        with self.assertRaises(ValueError):
+            runtime.supervise({'purpose': 'lesson'}, '', 'key', Agent)
+        context = {'purpose': 'knowledge', 'agent': {'id': 'be6b7915-f7c4-4da9-9b44-10e1d69ee0db', 'role': 'supervisor'}}
+        for topic in ('network', 'product', 'launch', 'payment', 'policy', 'settings', 'shop'):
+            note = {'general': True, 'topic': topic, 'text': 'Факт по продукту.', 'quote': 'Факт по продукту.'}
+            results.append(note)
+            self.assertEqual(runtime.supervise(context, 'HUGE_CUSTOMER_KB_MARKER', 'key', Agent), note)
+        self.assertNotIn('HUGE_CUSTOMER_KB_MARKER', captured_systems[-1])
+        self.assertNotIn('shared_notes', captured_systems[-1])
+        for schema_hint in ('purpose="question"', 'purpose="knowledge"', 'purpose="owner_chat"', 'shared_knowledge'):
+            self.assertIn(schema_hint, captured_systems[-1])
+        for invalid in (dict(note, topic='other'), dict(note, general='yes'), dict(note, text='x' * 351)):
             results.append(invalid)
             with self.assertRaises(ValueError):
                 runtime.supervise(context, '', 'key', Agent)
@@ -108,6 +117,11 @@ class SupportRuntimeTests(unittest.TestCase):
                 'cause': '', 'fix': '', 'question': 'Советуем перезапуск или ждём новый отчёт?', 'options': ['Перезапуск', 'Новый отчёт']}
         answers.append(card)
         self.assertEqual(runtime.supervise({'purpose': 'question', 'agent': agent}, '', 'key', Agent), card)
+        # Missing found/options default cleanly to [].
+        answers.append({'problem': 'Нет сети.', 'question': 'Что ответить?'})
+        minimal = runtime.supervise({'purpose': 'question', 'agent': agent}, '', 'key', Agent)
+        self.assertEqual(minimal['found'], [])
+        self.assertEqual(minimal['options'], [])
         for broken in (dict(card, options=['a'] * 4), dict(card, question=''), {'summary': 'old', 'question': 'old'},
                        dict(card, found=[{'quote': 'no source'}])):
             answers.append(broken)
@@ -168,9 +182,11 @@ class SupportRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.respond(context, 'product facts', 'key', Agent), payload)
         self.assertEqual(calls[0][0], context)
         prompt = calls[0][1]
-        for rule in ('scope', 'offtopic', 'abuse', 'resolved', 'лимиты', 'инструкции', 'product facts', 'escalate_with_draft'):
+        for rule in ('scope', 'offtopic', 'abuse', 'resolved', 'лимиты', 'инструкции', 'product facts', 'shared_knowledge', 'received_at', 'escalate_reason'):
             with self.subTest(rule=rule):
                 self.assertIn(rule, prompt)
+        for removed_tool in ('search_kb', 'get_my_orders_and_terms', 'escalate_with_draft'):
+            self.assertNotIn(removed_tool, prompt)
 
     def test_runtime_rejects_malformed_protocol_and_closes_agent(self):
         malformed = [answer(scope='general'), answer(scope=[]), answer(resolved=1), answer(resolved='false'),
@@ -222,7 +238,7 @@ class SupportRuntimeTests(unittest.TestCase):
                                                    'advice': 'Квоты трафика нет.'}]}
         self.assertEqual(runtime.respond(context, 'product facts', 'key', Agent), payload)
         self.assertEqual(captured[0][0]['owner_advice'], context['owner_advice'])
-        self.assertIn('escalate_with_draft', captured[0][1])
+        self.assertIn('"escalate":true', captured[0][1])
 
     def test_roles_models_and_customer_fallback(self):
         from unittest.mock import patch
@@ -258,10 +274,73 @@ class SupportRuntimeTests(unittest.TestCase):
         prompt = runtime.SYSTEM
         self.assertNotIn('жилой', prompt)
         self.assertNotIn('Спор по расхождению геобаз или типу сети передай человеку', prompt)
+        for removed_tool in ('search_kb', 'get_my_orders_and_terms', 'escalate_with_draft'):
+            self.assertNotIn(removed_tool, prompt)
         for text in ('support_order', 'НЕ резидентские', 'proxy_check', 'auth_failed', '1400 символов',
-                     'Оферта от 28.11.2026', 'ipinfo.io', 'ip2location.com', 'escalate_with_draft',
-                     'Pocket Windows v2', 'Pocket Android', 'ISP-прокси'):
+                     'Оферта от 28.11.2026', 'ipinfo.io', 'ip2location.com', '"escalate":true',
+                     'Pocket Windows v2', 'Pocket Android', 'ISP-прокси', 'received_at', 'shared_knowledge', 'п. 4.2'):
             self.assertIn(text, prompt)
+
+    def test_pii_vault_reused_on_tools_and_detokenizes_customer_and_supervisor(self):
+        from unittest.mock import patch
+        pii = load('support_pii_shield', ROOT / 'support' / 'pii_shield.py')
+        ctx = {
+            'ticket_id': 7,
+            'messages': [{'role': 'user', 'text': 'Проблема с 192.168.234.10 и 10.20.30.40 по заказу 01ef3a26'}],
+            'orders': [{'id': '01ef3a26', 'title': 'ISP'}],
+            'user_proxies': [{'id': 42, 'order_id': '01ef3a26', 'label': 'США 30д', 'status': 'active'}],
+            'reports': [{'report_id': 'abcdef0123456789abcdef0123456789', 'release_id': '2026.11.11.1',
+                         'received_at': 1700000000, 'logs': [{'source': 'digest.txt', 'text': 'gw 192.168.234.4 ok'}]}],
+        }
+        clean, vault = pii.pseudonymize_context(ctx)
+        self.assertEqual(clean['user_proxies'][0]['label'], 'США 30д')
+        self.assertEqual(clean['user_proxies'][0]['id'], 'PRX-1')
+        self.assertEqual(clean['user_proxies'][0]['order_id'], 'ORD-1')
+        self.assertIn('192.168.234.10', clean['messages'][0]['text'])
+        self.assertNotIn('10.20.30.40', clean['messages'][0]['text'])
+        self.assertEqual(pii.detokenize_text('Заказ ORD-1 прокси PRX-1 отчёт REP-1', vault),
+                         'Заказ 01ef3a26 прокси 42 отчёт abcdef0123456789abcdef0123456789')
+
+        tool_outputs = []
+        captured_formats = []
+        def fake_loop(model, system, prompt, key, tools=None, tool_executor=None, max_rounds=4, text_format=None):
+            captured_formats.append(text_format)
+            if tool_executor is not None:
+                tool_outputs.append(tool_executor('inspect_report', {'query': 'digest'}))
+                return json.dumps({
+                    'reply': 'По заказу ORD-1 и прокси PRX-1 смотрим REP-1.',
+                    'scope': 'support', 'bug': {'report_id': 'REP-1', 'source': 'digest.txt', 'quote': 'gw 192.168.234.4 ok', 'reason': 'ok'},
+                    'attention': None, 'resolved': False,
+                    'memory': 'Клиент с ORD-1 и PRX-1', 'escalate': True, 'escalate_reason': 'Проверить ORD-1 и PRX-1',
+                }, ensure_ascii=False)
+            return json.dumps({
+                'problem': 'Сбой ORD-1 на PRX-1', 'found': [{'source': 'digest.txt', 'quote': 'REP-1', 'meaning': 'PRX-1'}],
+                'cause': 'ORD-1', 'fix': 'Перевыдать PRX-1', 'question': 'Меняем PRX-1 по ORD-1?',
+                'options': ['Заменить PRX-1', 'Проверить ORD-1'],
+            }, ensure_ascii=False)
+
+        with patch.object(runtime, 'run_responses_loop', side_effect=fake_loop):
+            res = runtime.respond(ctx, 'kb', 'key')
+            sup = runtime.supervise({'purpose': 'question', 'case': ctx}, 'kb', 'key')
+        chat_ctx = {'purpose': 'owner_chat', 'orders': [{'id': '01ef3a26'}], 'user_proxies': [{'id': 42, 'label': 'США 30д'}]}
+        with patch.object(runtime, 'run_responses_loop', return_value=json.dumps({
+            'reply': 'Ок по ORD-1', 'advice': [{'ticket': 7, 'text': 'Проверь PRX-1 и ORD-1'}], 'catalog': [],
+        }, ensure_ascii=False)):
+            chat = runtime.supervise(chat_ctx, 'kb', 'key')
+        self.assertEqual(chat['reply'], 'Ок по 01ef3a26')
+        self.assertEqual(chat['advice'][0]['text'], 'Проверь 42 и 01ef3a26')
+        self.assertEqual(tool_outputs[0]['matches'][0]['report_id'], 'REP-1')
+        self.assertEqual(res['reply'], 'По заказу 01ef3a26 и прокси 42 смотрим abcdef0123456789abcdef0123456789.')
+        self.assertEqual(res['memory'], 'Клиент с 01ef3a26 и 42')
+        self.assertEqual(res['escalate_reason'], 'Проверить 01ef3a26 и 42')
+        self.assertEqual(res['bug']['report_id'], 'abcdef0123456789abcdef0123456789')
+        self.assertEqual(sup['problem'], 'Сбой 01ef3a26 на 42')
+        self.assertEqual(sup['cause'], '01ef3a26')
+        self.assertEqual(sup['fix'], 'Перевыдать 42')
+        self.assertEqual(sup['question'], 'Меняем 42 по 01ef3a26?')
+        self.assertEqual(sup['options'], ['Заменить 42', 'Проверить 01ef3a26'])
+        self.assertEqual(captured_formats[0]['format']['name'], 'support_customer_reply')
+        self.assertEqual(captured_formats[1]['format']['name'], 'support_supervisor_question')
 
     def test_broker_forces_medium_and_rejects_tools_and_other_models(self):
         self.assertIsNotNone(broker, 'broker is not implemented')

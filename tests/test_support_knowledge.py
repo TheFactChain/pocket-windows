@@ -55,6 +55,25 @@ class SupportKnowledgeTests(unittest.TestCase):
         self.assertRegex(self.text, r'(?i)isp-прокси.{0,80}автоматическ')
         self.assertRegex(self.text, r'(?i)остальные товары.{0,80}вручную')
 
+    def test_kb_modules_and_knowledge_are_aligned_and_up_to_date(self):
+        kb_dir = KNOWLEDGE.parent / 'kb'
+        defense = (kb_dir / '01_company_defense.md').read_text(encoding='utf-8')
+        v1 = (kb_dir / '02_pocket_windows_v1.md').read_text(encoding='utf-8')
+        shop = (kb_dir / '05_shop_products.md').read_text(encoding='utf-8')
+        self.assertIn('Оферта от 28.11.2026', self.text)
+        self.assertNotIn('23.11.2026', self.text)
+        self.assertNotIn('`claude-kyc`', self.text)
+        self.assertIn('Верификация Claude (KYC)', self.text)
+        for doc in (self.text, defense, v1, shop):
+            self.assertNotIn('escalate_with_draft', doc)
+        self.assertIn('escalate=true', defense)
+        self.assertIn('4 или 8 ГБ ОЗУ', v1)
+        self.assertIn('2–4 CPU', v1)
+        self.assertIn('«Доступ к файлам ПК» по умолчанию выключен', v1)
+        self.assertIn('не для Pocket Android', shop)
+        self.assertIn('Hysteria 2', shop)
+        self.assertIn('windows-11-pro', shop)
+
 
 if __name__ == '__main__':
     unittest.main()

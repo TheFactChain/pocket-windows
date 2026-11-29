@@ -409,11 +409,49 @@ def ticket_list(items):
     return '\n'.join(out)
 
 
-def owner_card(who, card):
-    problem = ' '.join(card['problem'].split())
-    question = ' '.join(card['question'].split())
-    nick = esc(who) + '\n' if who.startswith('@') else ''
-    return nick + esc(problem) + '\n\n' + esc(question)
+OWNER_KIND = {'bug': '🐛 Баг', 'payment': '💳 Оплата', 'security': '🛡 Безопасность', 'failure': '⚠️ Сбой'}
+
+
+def owner_card(who, card, ticket_id=None, link='', facts='', kind=''):
+    problem = ' '.join((card.get('problem') or '').split())
+    question = ' '.join((card.get('question') or '').split())
+    header_parts = []
+    if kind in OWNER_KIND:
+        header_parts.append(OWNER_KIND[kind])
+    if ticket_id is not None:
+        header_parts.append('<a href="%s">#%d</a>' % (esc(link), ticket_id) if link else '#%d' % ticket_id)
+    buyer = ' '.join(str(who or '').split())
+    if buyer:
+        header_parts.append(esc(buyer))
+    header = ' '.join(header_parts)
+    parts = []
+    if header and problem:
+        parts.append('<b>%s</b>\n%s' % (header, esc(problem)))
+    elif header:
+        parts.append('<b>%s</b>' % header)
+    elif problem:
+        parts.append(esc(problem))
+    clean_facts = ' '.join(str(facts or '').split())[:600]
+    if clean_facts:
+        parts.append('📋 <b>Факты:</b> %s' % esc(clean_facts))
+    found = [item for item in (card.get('found') or []) if isinstance(item, dict) and item.get('quote')][:3]
+    if found:
+        quotes = []
+        for item in found:
+            src = esc(str(item.get('source') or ''))
+            quote = esc(' '.join(str(item.get('quote') or '').split())[:220])
+            meaning = esc(' '.join(str(item.get('meaning') or '').split())[:180])
+            line = '• <code>%s</code>: <code>%s</code>' % (src, quote) if src else '• <code>%s</code>' % quote
+            if meaning:
+                line += ' (%s)' % meaning
+            quotes.append(line)
+        parts.append('🔎 <b>В журналах:</b>\n' + '\n'.join(quotes))
+    if question:
+        parts.append('❓ ' + esc(question))
+    options = [' '.join(str(opt).split())[:200] for opt in (card.get('options') or []) if str(opt).strip()][:3]
+    if options:
+        parts.append('<b>Варианты:</b>\n' + '\n'.join('%d. %s' % (idx, esc(opt)) for idx, opt in enumerate(options, 1)))
+    return '\n\n'.join(parts)
 
 
 def fix_task(tid, card, state, report, issue, messages):

@@ -91,12 +91,18 @@ class AssistantDesk:
         if not await self.db(assistant.allow_supervisor_inference, self.now()):
             return await self.db(supervisor.retry_learning, job['key'], self.now(), False)
         try:
-            proposal = await self.call_supervisor({'purpose': 'knowledge',
-                                                  'agent': await self.db(supervisor.manager_context, self.now()), 'owner_text': job['text']})
+            proposal = await self.call_supervisor({
+                'purpose': 'knowledge',
+                'agent': await self.db(supervisor.manager_context, self.now()),
+                'owner_text': job['text'],
+                'shared_knowledge': await self.db(supervisor.shared_notes),
+            })
             note = await self.db(supervisor.finish_learning, job['key'], proposal, self.now())
             if note:
+                markup = kb([('🗑 Забыть', 'ow:forget:' + note['id'])])
                 await self.send_out('supervisor:knowledge:' + job['key'], 'text',
-                                    {'chat': job['owner_id'], 'text': 'Запомнил для всей поддержки: ' + note['text'], 'owner_private': True})
+                                    {'chat': job['owner_id'], 'text': 'Запомнил для всей поддержки: ' + note['text'],
+                                     'markup': markup.model_dump_json(exclude_none=True), 'owner_private': True})
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -186,12 +192,32 @@ class AssistantDesk:
         await message.answer('\n'.join(lines), disable_web_page_preview=True)
 
     def topic_link(self, ticket):
-        return 'https://t.me/c/%s/%d' % (str(self.cfg['support_chat'])[4:], ticket['topic_id']) if ticket and ticket['topic_id'] else ''
+        chat = self.cfg.get('support_chat')
+        if not chat or not ticket or not ticket['topic_id']:
+            return ''
+        raw = str(chat)
+        return 'https://t.me/c/%s/%d' % (raw[4:] if raw.startswith('-100') else raw.lstrip('-'), ticket['topic_id'])
+
+    async def on_notes_command(self, message):
+        if message.from_user is None or message.from_user.id != self.cfg.get('bug_admin'):
+            return
+        notes = await self.db(supervisor.shared_notes)
+        if not notes:
+            return await message.answer('Общих заметок в памяти поддержки пока нет.')
+        lines = ['<b>Память поддержки (%d)</b>' % len(notes)]
+        rows = []
+        for idx, note in enumerate(notes, 1):
+            lines.append('%d. [%s] %s' % (idx, esc(note['topic']), esc(note['text'])))
+            rows.append([('🗑 %d. %s' % (idx, note['text'][:28]), 'ow:forget:' + note['id'])])
+        await message.answer('\n'.join(lines)[:4096], reply_markup=kb(*rows[:20]))
 
     async def on_supervisor_message(self, message):
         source = 'owner:%d:%d' % (message.chat.id, message.message_id)
         descriptor = self.media_descriptor(message)
         text = message.text or message.caption or ''
+        cmd = text.strip().split()[0].split('@')[0].lower() if text.strip() else ''
+        if cmd == '/notes':
+            return await self.on_notes_command(message)
         if descriptor:
             try:
                 await self.db(media.queue, source, 0, message.from_user.id, descriptor, text, self.now(),
@@ -220,19 +246,34 @@ class AssistantDesk:
         await self.refresh_ticket(tickets.by_id(self.conn, ticket['id']))
 
     async def assistant_background(self):
-        while True:
-            await asyncio.sleep(2)
-            if not self.assistant_enabled():
-                continue
-            media_job = await self.db(media.claim, self.now())
-            if media_job is not None:
-                await self.process_support_media(media_job)
-            job = await self.db(assistant.claim_job, self.now())
-            if job is not None:
-                await self.answer_with_assistant(job)
-            learning = await self.db(supervisor.claim_learning, self.now())
-            if learning is not None:
-                await self.learn_owner_fact(learning)
+        lanes = {}
+        try:
+            while True:
+                await asyncio.sleep(2)
+                if not self.assistant_enabled():
+                    continue
+                for name, claimer, runner in (
+                    ('media', media.claim, self.process_support_media),
+                    ('assistant', assistant.claim_job, self.answer_with_assistant),
+                    ('learning', supervisor.claim_learning, self.learn_owner_fact),
+                ):
+                    task = lanes.get(name)
+                    if task is not None and not task.done():
+                        continue
+                    if task is not None:
+                        lanes.pop(name, None)
+                        if not task.cancelled() and task.exception() is not None:
+                            log.warning('support %s lane failed: %s', name, type(task.exception()).__name__)
+                    job = await self.db(claimer, self.now())
+                    if job is not None:
+                        lanes[name] = asyncio.create_task(runner(job))
+        except asyncio.CancelledError:
+            for task in lanes.values():
+                if not task.done():
+                    task.cancel()
+            if lanes:
+                await asyncio.gather(*lanes.values(), return_exceptions=True)
+            raise
 
     async def call_assistant(self, context):
         return await self.call_support_runtime('/v1/reply', context)
@@ -292,9 +333,9 @@ class AssistantDesk:
             raw = await self.call_assistant(scoped)
             answer = assistant.validate_answer(raw, scoped)
             if raw.get('bug') is not None and answer['bug'] is None:
-                raise ValueError('bug evidence does not match this report')
+                log.warning('dropping unverified bug evidence for ticket %d', tid)
             if raw.get('attention') is not None and answer['attention'] is None:
-                raise ValueError('attention evidence does not match this customer')
+                log.warning('dropping unverified attention evidence for ticket %d', tid)
             if not assistant.can_send(self.conn, tid, revision):
                 return await self.db(assistant.finish_job, tid, revision)
             repeated = assistant.suppress_repeated_consultation(scoped, answer)
@@ -313,7 +354,9 @@ class AssistantDesk:
             if reason or answer['bug'] or answer['attention']:
                 evidence = answer['bug'] or answer['attention'] or {}
                 kind = 'bug' if answer['bug'] else evidence.get('kind', 'consultation')
-                if (answer['scope'] == 'support' and not assistant.HANDOFF_REPLY.search(answer['reply'])
+                allow_handoff_text = bool(reason or answer.get('escalate')) and kind != 'bug'
+                if (answer['scope'] == 'support'
+                        and (allow_handoff_text or not assistant.HANDOFF_REPLY.search(answer['reply']))
                         and not assistant.UNKNOWN_REPLY.search(answer['reply'])):
                     await self.db(assistant.record_scope, tid, revision, answer['scope'], self.now())
                     await self.send_out('assistant:%d:%d' % (tid, revision), 'text',
@@ -328,6 +371,11 @@ class AssistantDesk:
             if assistant.HANDOFF_REPLY.search(answer['reply']):
                 if job['attempts'] < 2:
                     return await self.db(assistant.retry_job, tid, revision, self.now())
+                if not repeated:
+                    await self.send_out('staff:%d:%d' % (tid, revision), 'text',
+                                        {'chat': ticket['user_id'], 'text': WAIT_NOTICE})
+                    await self.request_owner_advice(tid, revision, 'Агент пообещал передать вопрос сотруднику без явной эскалации.')
+                    return await self.db(assistant.finish_job, tid, revision)
                 answer.update(reply=NO_NEXT_STEP, memory='', resolved=False)
             ticket = tickets.by_id(self.conn, tid)
             await self.db(assistant.record_scope, tid, revision, answer['scope'], self.now())
@@ -464,9 +512,12 @@ class AssistantDesk:
         saved = json.loads(tickets.kv_get(self.conn, key) or '{}')
         if saved and self.now() - saved['checked_at'] < assistant.PROXY_CHECK_TTL:
             return saved
-        buyer = [item for item in scoped.get('messages', []) if item['role'] == 'user']
-        report_text = ' '.join(r.get('what', '') for r in scoped.get('reports', []))
-        probe_text = (buyer[-1]['text'] if buyer else '') + ' ' + report_text
+        unanswered = []
+        for item in reversed(scoped.get('messages', [])):
+            if item.get('role') != 'user':
+                break
+            unanswered.append(item.get('text') or '')
+        probe_text = ' '.join(unanswered)
         if not assistant.PROXY_COMPLAINT.search(probe_text):
             return None
         order = scoped.get('support_order') or {}
@@ -521,27 +572,56 @@ class AssistantDesk:
                                         and not assistant.STAFF_REQUEST.fullmatch(item['text'].strip(' .!?'))), state['reason'])
             if not card['question'].strip():
                 card['question'] = 'Можешь взять это обращение?'
-            text = texts.owner_card(self.buyer_label(ticket['user_id']), card)
-            sent = await self.bot.send_message(state['owner'], text, reply_markup=self.owner_card_buttons(tid, request, card, state),
-                                               disable_web_page_preview=True)
+            link = self.topic_link(ticket)
+            saved_check = json.loads(tickets.kv_get(self.conn, 'assistant-probe:%d' % tid) or '{}')
+            facts = self._draft_facts(scoped, saved_check if saved_check.get('addresses') else None)
+            text = texts.owner_card(self.buyer_label(ticket['user_id']), card, ticket_id=tid, link=link,
+                                    facts=facts, kind=state.get('kind', ''))
+            markup = self.owner_card_buttons(tid, request, card, state, link=link)
+            sent = await self.bot.send_message(state['owner'], text, reply_markup=markup, disable_web_page_preview=True)
             await self.db(assistant.consultation_delivered, tid, request, state['owner'], sent.message_id, card)
             await self.db(supervisor.add_manager_message, 'question:%d:%d' % (tid, request), 'assistant',
                           'Вопрос по №%d: %s %s' % (tid, card['problem'], card['question']), self.now())
+            for idx, item in enumerate(media.attachments(self.conn, tid, state.get('through_message_id'))):
+                url = item.get('image_url') if isinstance(item, dict) else ''
+                if not isinstance(url, str) or not url.startswith('data:image/jpeg;base64,'):
+                    continue
+                try:
+                    raw_bytes = base64.b64decode(url.split(',', 1)[1], validate=True)
+                    if not raw_bytes.startswith(b'\xff\xd8\xff'):
+                        continue
+                    photo = BufferedInputFile(raw_bytes, filename='ticket-%d-%d.jpg' % (tid, idx + 1))
+                    await self.bot.send_photo(state['owner'], photo, caption='📎 Фото от покупателя по обращению №%d' % tid)
+                except Exception as err:
+                    log.warning('owner advice photo not sent for ticket %d: %s', tid, type(err).__name__)
 
     @staticmethod
-    def owner_card_buttons(tid, request, card, state):
+    def owner_card_buttons(tid, request, card, state, link=''):
+        rows = []
+        for idx, opt in enumerate((card.get('options') or [])[:3]):
+            label = ' '.join(str(opt).split())
+            if not label:
+                continue
+            short = label[:36] + ('…' if len(label) > 36 else '')
+            rows.append([('%d. %s' % (idx + 1, short), 'ow:o:%d:%d:%d' % (tid, request, idx))])
+        rows.append([('✍️ Свой ответ', 'ow:w:%d:%d' % (tid, request)), ('🙋 Отвечу сам', 'ow:h:%d:%d' % (tid, request))])
+        if link:
+            rows.append([('↗️ Открыть тему', link)])
         if state.get('kind') == 'bug' or card.get('fix'):
-            return kb([('Задача на исправление', 'ow:f:%d:%d' % (tid, request), None, '📁')])
-        return None
+            rows.append([('📁 Задача на исправление', 'ow:f:%d:%d' % (tid, request))])
+        return kb(*rows)
 
     async def close_owner_card(self, tid, request, note):
         """The answered card loses its buttons and says how it was answered, so the chat shows what is still open."""
         state = assistant.consultation_state(self.conn, tid)
         if state.get('request') != request or not state.get('message_id'):
             return
+        card = state.get('card') or {}
+        rows = [[('✅ ' + note[:60], 'ow:x:%d:%d' % (tid, request))]]
+        if state.get('kind') == 'bug' or card.get('fix'):
+            rows.append([('📁 Задача на исправление', 'ow:f:%d:%d' % (tid, request))])
         try:
-            await self.bot.edit_message_reply_markup(chat_id=state['owner'], message_id=state['message_id'], reply_markup=kb(
-                [('✅ ' + note[:60], 'ow:x:%d:%d' % (tid, request))]))
+            await self.bot.edit_message_reply_markup(chat_id=state['owner'], message_id=state['message_id'], reply_markup=kb(*rows))
         except Exception:
             log.debug('owner card not updated', exc_info=True)
 
@@ -550,9 +630,43 @@ class AssistantDesk:
         if call.from_user.id != owner:
             return await call.answer('Недоступно.', show_alert=True)
         parts = call.data.split(':')
-        action, tid, request = parts[1], int(parts[2]), int(parts[3])
+        action = parts[1] if len(parts) > 1 else ''
+        if action == 'noop':
+            return await call.answer()
+        if action == 'forget' and len(parts) >= 3:
+            removed = await self.db(supervisor.delete_note, parts[2])
+            if removed:
+                await call.answer('Заметку удалил из памяти поддержки.')
+                msg = getattr(call, 'message', None)
+                if msg and hasattr(msg, 'edit_reply_markup'):
+                    old_rows = getattr(getattr(msg, 'reply_markup', None), 'inline_keyboard', None) or []
+                    if len(old_rows) > 1:
+                        kept = [[(b.text, b.callback_data) for b in row if b.callback_data != call.data] for row in old_rows]
+                        new_markup = kb(*[r for r in kept if r])
+                    else:
+                        new_markup = kb([('🗑 Забыто', 'ow:noop')])
+                    try:
+                        await msg.edit_reply_markup(reply_markup=new_markup)
+                    except Exception:
+                        pass
+            else:
+                await call.answer('Заметка уже удалена.')
+            return
+        if len(parts) < 4:
+            return await call.answer()
+        tid, request = int(parts[2]), int(parts[3])
         if action == 'x':
             return await call.answer('Уже отвечено.')
+        if action == 'c':
+            await self.db(tickets.kv_delete, 'assistant-owner-awaiting:%d' % owner)
+            await call.answer('Ввод ответа отменён.')
+            msg = getattr(call, 'message', None)
+            if msg and hasattr(msg, 'edit_reply_markup'):
+                try:
+                    await msg.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
         if action == 'f':
             await call.answer()
             return await self.send_fix_task(owner, tid, request)
@@ -571,8 +685,12 @@ class AssistantDesk:
         elif action == 'w':
             await self.db(assistant.await_owner_text, owner, mapping, self.now())
             await call.answer()
-            await self.bot.send_message(owner, 'Напиши ответ по обращению №%d одним сообщением (текст, фото или голосовое). '
-                                               'Я передам его агенту, он продолжит разговор с клиентом.' % tid)
+            await self.bot.send_message(
+                owner,
+                'Напиши ответ по обращению №%d одним сообщением (текст, фото или голосовое). '
+                'Я передам его агенту, он продолжит разговор с клиентом.' % tid,
+                reply_markup=kb([('❌ Отмена', 'ow:c:%d:%d' % (tid, request))]),
+            )
         elif action == 'h':
             async with self.assistant_lock:
                 await self.db(assistant.set_mode, tid, 'human', self.now())
@@ -648,7 +766,7 @@ class AssistantDesk:
                                        or assistant.quota_notice_sent(self.conn, payload['chat'], payload['quota_hour'])):
             return
         key = 'assistant:%d:%d' % (tid, revision)
-        if assistant.HANDOFF_REPLY.search(payload['text']):
+        if assistant.HANDOFF_REPLY.search(payload['text']) and not payload.get('with_consultation'):
             payload.update(text=NO_NEXT_STEP, memory='', resolved=False)
         if not self.conn.execute('SELECT 1 FROM support_messages WHERE source_key=?', (key,)).fetchone():
             await self.bot.send_message(payload['chat'], payload['text'], parse_mode=None)

@@ -105,6 +105,25 @@ class TicketTests(unittest.TestCase):
         tickets.kv_delete(self.conn, 'orders_topic')
         self.assertIsNone(tickets.kv_get(self.conn, 'orders_topic'))
 
+    def test_reopen_resets_stale_assistant_mode_to_auto(self):
+        for mode in ('human', 'consult', 'bug'):
+            with self.subTest(via='for_message', mode=mode):
+                ticket, _ = self.new(7, NOW)
+                self.conn.execute('UPDATE tickets SET assistant_mode=? WHERE id=?', (mode, ticket['id']))
+                tickets.close(self.conn, ticket['id'], NOW + 10)
+                reopened, kind = tickets.for_message(self.conn, 7, 'новый вопрос', NOW + 20)
+                self.assertEqual((kind, reopened['id'], reopened['assistant_mode']), ('reopened', ticket['id'], 'auto'))
+                tickets.close(self.conn, ticket['id'], NOW + 30)
+                tickets.mark_topic_deleted(self.conn, ticket['id'])
+            with self.subTest(via='reopen', mode=mode):
+                ticket, _ = self.new(8, NOW)
+                self.conn.execute('UPDATE tickets SET assistant_mode=? WHERE id=?', (mode, ticket['id']))
+                tickets.close(self.conn, ticket['id'], NOW + 10)
+                reopened = tickets.reopen(self.conn, ticket['id'], NOW + 20)
+                self.assertEqual((reopened['id'], reopened['assistant_mode']), (ticket['id'], 'auto'))
+                tickets.close(self.conn, ticket['id'], NOW + 30)
+                tickets.mark_topic_deleted(self.conn, ticket['id'])
+
 
 if __name__ == '__main__':
     unittest.main()

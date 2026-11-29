@@ -8,22 +8,14 @@ from urllib.parse import urlencode, urlsplit
 
 ALLOWED_TOOLS = {
     'check_my_proxies',
-    'get_my_orders_and_terms',
     'inspect_report',
-    'search_kb',
     'web_search',
-    'escalate_with_draft',
 }
 
 TOOL_SCHEMAS = [
     {
         'type': 'function', 'name': 'check_my_proxies',
         'description': 'Проверить статус и геолокацию (ipinfo.io, ip2location.com) прокси текущего покупателя.',
-        'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
-    },
-    {
-        'type': 'function', 'name': 'get_my_orders_and_terms',
-        'description': 'Получить заказы покупателя, статус очереди ISP, активные прокси и факт принятия Оферты.',
         'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
     },
     {
@@ -36,15 +28,6 @@ TOOL_SCHEMAS = [
         },
     },
     {
-        'type': 'function', 'name': 'search_kb',
-        'description': 'Открыть модуль базы знаний: defense (оферта/споры), v1 (Pocket Windows v1/0x5A), v2 (Pocket Windows v2 без ВМ), android (Pocket Android), shop (товары), fixes (частые решения).',
-        'parameters': {
-            'type': 'object',
-            'properties': {'module': {'type': 'string', 'enum': ['defense', 'v1', 'v2', 'android', 'shop', 'fixes']}},
-            'required': ['module'], 'additionalProperties': False,
-        },
-    },
-    {
         'type': 'function', 'name': 'web_search',
         'description': 'Поиск технической документации по редким ошибкам Windows/WSL/Hyper-V/QEMU/Pocket (без персональных данных).',
         'parameters': {
@@ -53,28 +36,7 @@ TOOL_SCHEMAS = [
             'required': ['query'], 'additionalProperties': False,
         },
     },
-    {
-        'type': 'function', 'name': 'escalate_with_draft',
-        'description': 'Передать обращение человеку (при запросе возврата/замены, споре, мате, нерабочем прокси, ручном продлении или тупике) с черновиком ответа.',
-        'parameters': {
-            'type': 'object',
-            'properties': {
-                'reason': {'type': 'string', 'description': 'Краткая причина передачи человеку (10-300 символов)'},
-                'draft_reply': {'type': 'string', 'description': 'Готовый вежливый черновик ответа покупателю'},
-            },
-            'required': ['reason', 'draft_reply'], 'additionalProperties': False,
-        },
-    },
 ]
-
-KB_MAP = {
-    'defense': '01_company_defense.md',
-    'v1': '02_pocket_windows_v1.md',
-    'v2': '03_pocket_windows_v2.md',
-    'android': '04_pocket_android.md',
-    'shop': '05_shop_products.md',
-    'fixes': '06_known_fixes.md',
-}
 
 PII_SCRUB = re.compile(
     r'[\w.+-]+@[\w.-]+|@\w+|\b(?:\d{1,3}\.){3}\d{1,3}\b|'
@@ -165,18 +127,6 @@ def execute_tool(name, args, context, kb_dir, state):
             return live
         return {'error': 'proxy_check_unavailable', 'note': 'Проверка прокси временно недоступна; не утверждай, что у клиента нет прокси.'}
 
-    if name == 'get_my_orders_and_terms':
-        return {
-            'support_order': context.get('support_order'),
-            'orders': context.get('orders', [])[:5],
-            'isp_queue': context.get('isp_queue'),
-            'user_proxies': context.get('user_proxies', [])[:5],
-            'terms_accepted': context.get('terms_accepted', False),
-            'catalog': [{'sku': c['sku'], 'title': c['title'], 'price_rub': c['price_kop'] / 100,
-                         'period': c.get('period', ''), 'delivery': c.get('delivery', ''),
-                         'description': c.get('description', '')[:160]} for c in context.get('catalog', [])[:20]],
-        }
-
     if name == 'inspect_report':
         q = str(args.get('query', 'digest')).lower()
         hits = []
@@ -185,28 +135,20 @@ def execute_tool(name, args, context, kb_dir, state):
                 src = str(item.get('source', ''))
                 txt = str(item.get('text', ''))
                 if q in src.lower() or q in txt.lower() or src == 'digest.txt':
-                    hits.append({'report_id': rep.get('report_id'), 'release_id': rep.get('release_id'),
-                                 'source': src, 'text': txt[:3500]})
+                    hits.append({
+                        'report_id': rep.get('report_id'),
+                        'release_id': rep.get('release_id'),
+                        'received_at': rep.get('received_at'),
+                        'source': src,
+                        'text': txt[:3500],
+                    })
                     if len(hits) >= 3:
                         break
+            if len(hits) >= 3:
+                break
         return {'matches': hits} if hits else {'matches': [], 'note': 'Приложенных отчётов не найдено.'}
-
-    if name == 'search_kb':
-        mod = KB_MAP.get(str(args.get('module', '')).lower())
-        if not mod:
-            return {'error': 'unknown module'}
-        path = Path(kb_dir) / mod
-        if path.is_file():
-            return {'module': mod, 'text': path.read_text(encoding='utf-8')[:6000]}
-        return {'error': 'module not installed'}
 
     if name == 'web_search':
         return _web_search(args.get('query', ''))
-
-    if name == 'escalate_with_draft':
-        state['escalated'] = True
-        state['escalate_reason'] = str(args.get('reason', ''))[:400]
-        state['draft_reply'] = str(args.get('draft_reply', ''))[:1500]
-        return {'ok': True, 'status': 'queued_for_human_review'}
 
     raise ValueError('unhandled tool')

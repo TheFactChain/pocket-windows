@@ -303,7 +303,11 @@ class SupportDesk(AssistantDesk):
 
     async def to_buyer(self, user_id, text, markup=None, subject='', reply_to=None):
         """A message of the bot into the topic of this buyer (the order card, alerts): found, reopened or made. Raises on failure."""
-        ticket, kind = await self.db(tickets.for_message, user_id, subject or 'Заказ', self.now())
+        now = self.now()
+        ticket, kind = await self.db(tickets.for_message, user_id, subject or 'Заказ', now)
+        if kind == 'reopened' and ticket['last_in'] > ticket['last_out']:
+            await self.db(tickets.note_out, ticket['id'], now)
+            ticket = tickets.by_id(self.conn, ticket['id'])
         for attempt in (0, 1):
             try:
                 thread = await self.ensure_topic(ticket, reopen=kind == 'reopened' and attempt == 0, tries=NO_TOPICS_AFTER)
@@ -314,6 +318,12 @@ class SupportDesk(AssistantDesk):
             except Exception as error:
                 if attempt or verdict(error) != 'thread':
                     raise
+                if 'topic_closed' in str(error).lower() and ticket['topic_id']:
+                    try:
+                        await self.bot.reopen_forum_topic(chat_id=self.cfg['support_chat'], message_thread_id=ticket['topic_id'])
+                        continue
+                    except Exception:
+                        log.debug('topic not reopened on retry', exc_info=True)
                 await self.db(tickets.set_topic, ticket['id'], None)  # the topic was deleted by hand: make a new one
                 ticket = tickets.by_id(self.conn, ticket['id'])
 
@@ -380,7 +390,11 @@ class SupportDesk(AssistantDesk):
         if ticket['status'] != 'open':
             return await self.warn(ticket, now, 'Обращение закрыто, покупателю это не уйдёт. Нажми «Открыть снова» на карточке.')
         async with self.assistant_lock:
+            consult_state = assistant.consultation_state(self.conn, ticket['id'])
+            open_consult = assistant.consultation(self.conn, ticket['id'], consult_state.get('request'))
             await self.db(assistant.set_mode, ticket['id'], 'human', now)
+        if open_consult:
+            await self.close_owner_card(ticket['id'], open_consult['request'], 'Ответил в теме')
         await self.db(assistant.add_message, ticket['id'], 'human', 'out:%d:%d' % (message.chat.id, message.message_id), text, now)
         name_before = self.topic_name(ticket)
         status = await self.send_out('out:%d:%d' % (message.chat.id, message.message_id), 'copy',

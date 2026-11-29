@@ -195,6 +195,44 @@ class MediaQueueTests(unittest.TestCase):
             media.queue(self.conn, 'in:7:next', self.ticket['id'], 7, IMAGE, '', start + 3 * 3600 + 1)
         self.assertTrue(media.queue(self.conn, 'in:7:next', self.ticket['id'], 7, IMAGE, '', start + 86400 + 1)['created'])
 
+    def test_attachments_only_include_unanswered_user_burst_and_media_debounce_is_three_seconds(self):
+        first = self.queued(source='in:7:img1')
+        media.save_result(self.conn, first['key'], {'kind': 'image', 'image_url': JPEG_URL, 'text': ''}, NOW + 1)
+        media.finish(self.conn, first['key'], NOW + 2)
+        self.assertIsNone(assistant.claim_job(self.conn, NOW + 4))
+        self.assertIsNotNone(assistant.claim_job(self.conn, NOW + 5))
+        self.assertEqual([item['source_key'] for item in media.attachments(self.conn, self.ticket['id'])], ['in:7:img1'])
+        # Assistant reply clears prior images from attachments so images_withheld_count never sticks.
+        assistant.add_message(self.conn, self.ticket['id'], 'assistant', 'assistant:1:1', 'Ответ поддержки.', NOW + 6)
+        self.assertEqual(media.attachments(self.conn, self.ticket['id']), [])
+        assistant.add_message(self.conn, self.ticket['id'], 'user', 'in:7:txt1', 'А сколько стоит прокси?', NOW + 7)
+        self.assertEqual(media.attachments(self.conn, self.ticket['id']), [])
+        # New image after the reply is returned, and cleared again after a human reply.
+        second = self.queued(source='in:7:img2')
+        media.save_result(self.conn, second['key'], {'kind': 'image', 'image_url': JPEG_URL, 'text': ''}, NOW + 8)
+        media.finish(self.conn, second['key'], NOW + 9)
+        self.assertEqual([item['source_key'] for item in media.attachments(self.conn, self.ticket['id'])], ['in:7:img2'])
+        assistant.add_message(self.conn, self.ticket['id'], 'human', 'human:1:1', 'Проверил скрин.', NOW + 10)
+        self.assertEqual(media.attachments(self.conn, self.ticket['id']), [])
+
+    def test_attachments_with_through_message_id_survives_escalated_assistant_reply(self):
+        old_img = self.queued(source='in:7:old')
+        media.save_result(self.conn, old_img['key'], {'kind': 'image', 'image_url': JPEG_URL, 'text': ''}, NOW + 1)
+        media.finish(self.conn, old_img['key'], NOW + 2)
+        assistant.add_message(self.conn, self.ticket['id'], 'assistant', 'assistant:1:1', 'Первый ответ.', NOW + 3)
+        cur_img = self.queued(source='in:7:cur')
+        media.save_result(self.conn, cur_img['key'], {'kind': 'image', 'image_url': JPEG_URL, 'text': ''}, NOW + 4)
+        media.finish(self.conn, cur_img['key'], NOW + 5)
+        assistant.add_message(self.conn, self.ticket['id'], 'user', 'in:7:note', 'Вот скрин ошибки', NOW + 6)
+        through_id = self.conn.execute("SELECT id FROM support_messages WHERE source_key='in:7:note'").fetchone()[0]
+        # Escalated assistant reply lands before deliver_owner_question reads attachments.
+        assistant.add_message(self.conn, self.ticket['id'], 'assistant', 'assistant:1:2', 'Изображение передано сотруднику.', NOW + 7)
+        later_img = self.queued(source='in:7:later')
+        media.save_result(self.conn, later_img['key'], {'kind': 'image', 'image_url': JPEG_URL, 'text': ''}, NOW + 8)
+        media.finish(self.conn, later_img['key'], NOW + 9)
+        self.assertEqual([item['source_key'] for item in media.attachments(self.conn, self.ticket['id'], through_id)], ['in:7:cur'])
+        self.assertEqual([item['source_key'] for item in media.attachments(self.conn, self.ticket['id'])], ['in:7:later'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,8 +9,10 @@ from .db import tx
 from . import tickets
 
 LEARNING_PREFIX = 'support-supervisor-learning:'
-TOPICS = ('network', 'product', 'settings', 'shop')
-PUBLIC_FACT = re.compile(r'pocket\s*windows|покет|прокси|proxy|claude|chatgpt|youtube|ютуб|трафик|настройк|обновлен|по\s+умолчанию|для\s+всех', re.I)
+TOPICS = ('network', 'product', 'launch', 'payment', 'policy', 'settings', 'shop')
+PUBLIC_FACT = re.compile(
+    r'pocket\s*windows|покет|прокси|proxy|claude|chatgpt|grok|perplexity|antigravity|android|андроид|happ|оферт|возврат|'
+    r'youtube|ютуб|трафик|настройк|обновлен|по\s+умолчанию|для\s+всех', re.I)
 PRIVATE_FACT = re.compile(
     r'<redacted>|[\r\n\x00]|\b\d{5,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|'
     r'\+?\d(?:[\s()-]*\d){8,}|::|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|'
@@ -60,9 +62,29 @@ def manager_context(conn, now):
     return _agent(conn, 'support-supervisor', 'supervisor', now)
 
 
+def note_id(text):
+    return hashlib.sha256(str(text).casefold().encode('utf-8')).hexdigest()[:12]
+
+
 def shared_notes(conn):
-    return [{name: note[name] for name in ('topic', 'text', 'confirmed_at')}
-            for note in _load(conn, 'support-shared-notes', [])[-40:]]
+    out = []
+    for note in _load(conn, 'support-shared-notes', [])[-40:]:
+        out.append({'id': note.get('id') or note_id(note['text']), 'topic': note['topic'],
+                    'text': note['text'], 'confirmed_at': note['confirmed_at']})
+    return out
+
+
+def delete_note(conn, target_id):
+    if not isinstance(target_id, str) or not target_id.strip():
+        return None
+    target = target_id.strip()
+    with tx(conn):
+        notes = shared_notes(conn)
+        removed = next((note for note in notes if note['id'] == target), None)
+        if removed is None:
+            return None
+        _save(conn, 'support-shared-notes', [note for note in notes if note['id'] != target])
+        return removed
 
 
 def enqueue_learning(conn, owner_id, source_key, text, now):
@@ -124,7 +146,7 @@ def _checked_note(proposal, owner_text, now):
     from .assistant import redact
     if redact(text) != text:
         return None
-    return {'topic': proposal['topic'], 'text': text, 'confirmed_at': now}
+    return {'id': note_id(text), 'topic': proposal['topic'], 'text': text, 'confirmed_at': now}
 
 
 def finish_learning(conn, key, proposal, now):

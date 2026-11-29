@@ -188,7 +188,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         owner = [m[1] for m in self.bot.sent if m[0] == 1]
         self.assertEqual(len(owner), 6)
         self.assertTrue(any('Файловый помощник завершился' in text for text in owner))
-        self.assertFalse(any('NullReferenceException' in text for text in owner))
+        self.assertTrue(any('NullReferenceException' in text for text in owner))
         # Every model answer reaches the buyer while the owner decides; the failed run has no answer to send.
         self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 5)
         self.assertFalse(any(m[0] == -1001 and ('tg://user?id=' in m[1] or 'Причина: unclear' in m[1]) for m in self.bot.sent))
@@ -219,8 +219,10 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
             if job:
                 await self.shop.answer_with_assistant(job)
         sent = [m[1] for m in self.bot.sent if m[0] == 7]
-        self.assertEqual(sent, ['Пока не могу подсказать надёжный следующий шаг.'])
-        self.assertEqual(assistant.consultation_state(self.conn, tid), {})
+        self.assertEqual(sent, ['Уточняю детали, отвечу в этом чате.'])
+        self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'consult')
+        self.assertEqual(assistant.consultation_state(self.conn, tid)['status'], 'waiting')
+        self.assertEqual(len([m for m in self.bot.sent if m[0] == 1]), 1)
 
     async def test_manager_request_bypasses_model_quota_and_owner_advice_continues_same_case(self):
         ticket = self.linked()
@@ -276,8 +278,8 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 150))
         self.assertTrue(any(m[0] == 7 and 'нет квоты' in m[1] for m in self.bot.sent))
         assistant.add_message(self.conn, ticket['id'], 'user', 'ask-manager-again', quote, NOW + 151)
-        self.shop.now = lambda: NOW + 155
-        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 155))
+        self.shop.now = lambda: NOW + 158
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 158))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM outbox WHERE kind='owner_question'").fetchone()[0], 2)
 
     async def test_same_decision_is_not_reopened_but_a_new_problem_reaches_the_owner(self):
@@ -300,7 +302,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         reply.reply_to_message = SimpleNamespace(message_id=message_id)
         self.assertTrue(await self.shop.handle_owner_advice(reply))
         assistant.add_message(self.conn, ticket_id, 'user', 'ask:repeat', repeat, NOW + 11)
-        for offset in (16, 50, 120):
+        for offset in (18, 52, 120):
             self.shop.now = lambda value=offset: NOW + value
             job = assistant.claim_job(self.conn, self.shop.now())
             if job:
@@ -400,7 +402,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn('Помощник завершился', notes[0])
         self.assertFalse(any(item[0] in (2, 7) for item in self.bot.sent))
-        self.assertNotIn('NullReferenceException', notes[0])
+        self.assertIn('NullReferenceException', notes[0])
         state = assistant.consultation_state(self.conn, ticket['id'])
         self.assertEqual(state['kind'], 'bug')
         self.assertIn('NullReferenceException', state['card']['found'][0]['quote'])
@@ -426,9 +428,24 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
                 'cause': 'Сбой файлового помощника.', 'fix': 'host/files: проверить null в обработке SMB2 CREATE.',
                 'question': 'Советуем откат или ждём исправления?', 'options': ['Откатиться на прошлую версию.', 'Подождать исправления.']}
         sent = await self.ask_owner(ticket, 'Передай руководителю', card)
-        self.assertEqual(sent[1], '@buyer\nФайлы не открываются после обновления.\n\nСоветуем откат или ждём исправления?')
+        self.assertIn('#%d' % ticket['id'], sent[1])
+        self.assertIn('https://t.me/c/1/77', sent[1])
+        self.assertIn('@buyer', sent[1])
+        self.assertIn('Файлы не открываются после обновления.', sent[1])
+        self.assertIn('NullReferenceException', sent[1])
+        self.assertNotIn('строка, которой нет', sent[1])
+        self.assertIn('Советуем откат или ждём исправления?', sent[1])
+        self.assertIn('1. Откатиться на прошлую версию.', sent[1])
+        self.assertIn('2. Подождать исправления.', sent[1])
         from test_shop_bot import sent_buttons
-        self.assertEqual(sent_buttons(sent), ['ow:f:%d:2' % ticket['id']])
+        self.assertEqual(sent_buttons(sent), [
+            'ow:o:%d:2:0' % ticket['id'],
+            'ow:o:%d:2:1' % ticket['id'],
+            'ow:w:%d:2' % ticket['id'],
+            'ow:h:%d:2' % ticket['id'],
+            'https://t.me/c/1/77',
+            'ow:f:%d:2' % ticket['id'],
+        ])
         message_id = assistant.consultation_state(self.conn, ticket['id'])['message_id']
         reply = Target(user_id=1, text='Подождать исправления.')
         reply.reply_to_message = SimpleNamespace(message_id=message_id)
@@ -539,7 +556,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         reply.reply_to_message = SimpleNamespace(message_id=question['message_id'])
         await self.shop.handle_owner_advice(reply)
         assistant.add_message(self.conn, tid, 'user', 'ask:same-bug', 'А сейчас что попробовать?', NOW + 11)
-        self.shop.now = lambda: NOW + 16
+        self.shop.now = lambda: NOW + 18
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, self.shop.now()))
         self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'auto')
         self.assertEqual(assistant.consultation_state(self.conn, tid)['request'], question['request'])
@@ -578,7 +595,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         reply.reply_to_message = SimpleNamespace(message_id=question['message_id'])
         await self.shop.handle_owner_advice(reply)
         assistant.add_message(self.conn, tid, 'user', 'ask:payment', payment, NOW + 11)
-        self.shop.now = lambda: NOW + 16
+        self.shop.now = lambda: NOW + 18
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, self.shop.now()))
         self.assertEqual(assistant.consultation_state(self.conn, tid)['kind'], 'payment')
 
@@ -691,7 +708,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.shop.call_assistant = forbidden
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 10))
         assistant.add_message(self.conn, ticket['id'], 'user', 'quota:again', 'Ещё вопрос', NOW + 11)
-        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 15))
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 18))
         self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 1)
 
     async def test_bot_never_stops_on_turn_count_and_escalate_asks_owner_advice_only(self):
@@ -732,7 +749,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 10))
         assistant.add_message(self.conn, ticket['id'], 'user', 'limit:new', 'Ещё вопрос', NOW + 11)
         self.bot.send_message = original
-        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 15))
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 18))
         self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 1)
 
     async def test_distinct_attention_after_manual_resume_reaches_owner(self):
@@ -772,6 +789,129 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.on_start(target, type('Command', (), {'args': 'report_' + 'x' * 32})())
         self.assertIn('Ссылка', target.shown[-1][0])
         self.assertNotIn('Файлы', target.shown[-1][0])
+
+    async def test_owner_cancel_button_clears_awaiting_and_topic_reply_closes_dm_card(self):
+        ticket = self.linked()
+        edited = []
+        async def edit_markup(**kw):
+            edited.append(kw)
+        self.bot.edit_message_reply_markup = edit_markup
+        await self.ask_owner(ticket, 'Передай руководителю')
+        await self.shop.on_owner_button(Target(user_id=1, data='ow:w:%d:2' % ticket['id']))
+        from test_shop_bot import sent_buttons
+        prompt = [m for m in self.bot.sent if m[0] == 1][-1]
+        self.assertEqual(sent_buttons(prompt), ['ow:c:%d:2' % ticket['id']])
+        await self.shop.on_owner_button(Target(user_id=1, data='ow:c:%d:2' % ticket['id']))
+        self.assertIsNone(assistant.take_owner_text(self.conn, 1, NOW + 20))
+        await self.shop.on_owner_reply(GroupMessage(77, 1, 'Ответил прямо в теме', name='Owner'))
+        self.assertTrue(edited)
+        btns = [b.text for row in edited[-1]['reply_markup'].inline_keyboard for b in row]
+        self.assertTrue(any('Ответил в теме' in text for text in btns))
+
+    async def test_close_owner_card_preserves_fix_button_on_bug_cards_and_sends_buyer_photo(self):
+        import base64
+        from shop import media
+        ticket = self.linked()
+        jpeg = b'\xff\xd8\xff\xe0\x00\x10JFIF' + b'\x00' * 32
+        img_url = 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')
+        assistant.add_message(self.conn, ticket['id'], 'user', 'img:1', 'Скрин ошибки, позови руководителя', NOW + 2,
+                              media_descriptor={'kind': 'image', 'file_id': 'f1', 'mime': 'image/jpeg', 'size': len(jpeg)})
+        job = media.claim(self.conn, NOW + 3)
+        media.save_result(self.conn, job['key'], {'kind': 'image', 'image_url': img_url, 'text': ''}, NOW + 3)
+        media.finish(self.conn, job['key'], NOW + 3)
+        photos, edited = [], []
+        async def send_photo(chat, photo, caption=None):
+            photos.append((chat, photo.data, caption))
+        async def edit_markup(**kw):
+            edited.append(kw)
+        self.bot.send_photo = send_photo
+        self.bot.edit_message_reply_markup = edit_markup
+        card = {'problem': 'Ошибка на экране.', 'found': [], 'cause': 'Баг.', 'fix': 'Поправить UI.',
+                'question': 'Что ответить?', 'options': ['Перезапустить.']}
+        await self.ask_owner(ticket, 'Передай руководителю', card)
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0][0], 1)
+        self.assertEqual(photos[0][1], jpeg)
+        state = assistant.consultation_state(self.conn, ticket['id'])
+        await self.shop.close_owner_card(ticket['id'], state['request'], 'Вариант 1')
+        callbacks = [b.callback_data for row in edited[-1]['reply_markup'].inline_keyboard for b in row]
+        self.assertIn('ow:f:%d:%d' % (ticket['id'], state['request']), callbacks)
+
+    async def test_invalid_quote_downgrades_and_escalated_reply_is_not_clobbered(self):
+        ticket = self.linked()
+        async def bad_quote(context):
+            return {'scope': 'support', 'reply': 'Попробуй перезапустить приложение.',
+                    'bug': {'report_id': RID, 'source': 'logs/host-files.log', 'quote': 'nonexistent quote text long enough 123456', 'reason': 'выдумка модели'},
+                    'attention': {'kind': 'unclear', 'quote': 'нет такого текста', 'reason': 'выдумка модели'}}
+        self.shop.call_assistant = bad_quote
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 10))
+        self.assertTrue(any(m[0] == 7 and 'перезапустить приложение' in m[1] for m in self.bot.sent))
+
+        assistant.add_message(self.conn, ticket['id'], 'user', 'esc:1', 'Нужен возврат по заказу', NOW + 12)
+        async def escalated_reply(context):
+            return {'scope': 'support', 'reply': 'Проверил условия оферты. Передал вопрос руководителю для решения.',
+                    'escalate': True, 'escalate_reason': 'Запрос возврата'}
+        self.shop.call_assistant = escalated_reply
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 20))
+        buyer_msgs = [m[1] for m in self.bot.sent if m[0] == 7]
+        self.assertIn('Проверил условия оферты. Передал вопрос руководителю для решения.', buyer_msgs[-1])
+
+    async def test_learn_owner_fact_has_forget_button_and_notes_command(self):
+        from shop import supervisor
+        seen = []
+        async def manager(context):
+            seen.append(context)
+            return {'general': True, 'topic': 'policy', 'text': context['owner_text'], 'quote': context['owner_text']}
+        self.shop.call_supervisor = manager
+        key = supervisor.queue_learning(self.conn, 1, 'forget:1', 'По оферте возврат оформляется после проверки.', NOW)
+        await self.shop.learn_owner_fact(supervisor.claim_learning(self.conn, NOW))
+        self.assertIn('shared_knowledge', seen[0])
+        notes = supervisor.shared_notes(self.conn)
+        self.assertEqual(len(notes), 1)
+        from test_shop_bot import sent_buttons
+        sent = [m for m in self.bot.sent if m[0] == 1][-1]
+        self.assertEqual(sent_buttons(sent), ['ow:forget:' + notes[0]['id']])
+        cmd = Target(user_id=1, text='/notes')
+        await self.shop.on_private_message(cmd)
+        self.assertIn('Память поддержки', cmd.shown[-1][0])
+        await self.shop.on_owner_button(Target(user_id=1, data='ow:forget:' + notes[0]['id']))
+        self.assertEqual(supervisor.shared_notes(self.conn), [])
+
+    async def test_proxy_check_ignores_stale_report_what_and_topic_link_handles_chat_ids(self):
+        ticket = self.linked()
+        self.shop.cfg['support_chat'] = -100987654
+        self.assertEqual(self.shop.topic_link(ticket), 'https://t.me/c/987654/77')
+        self.shop.cfg['support_chat'] = -987654
+        self.assertEqual(self.shop.topic_link(ticket), 'https://t.me/c/987654/77')
+        scoped = {'messages': [{'role': 'user', 'text': 'Прокси не работает'}, {'role': 'assistant', 'text': 'Проверяю'},
+                               {'role': 'user', 'text': 'Спасибо, как оплатить ChatGPT?'}],
+                  'reports': [{'what': 'Прокси не работает'}]}
+        self.assertIsNone(await self.shop.proxy_check(ticket['id'], 7, scoped))
+
+    async def test_model_escalated_reply_still_forwards_buyer_photo_to_owner_dm(self):
+        import base64
+        from shop import media
+        ticket = self.linked()
+        jpeg = b'\xff\xd8\xff\xe0\x00\x10JFIF' + b'\x01' * 32
+        img_url = 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')
+        assistant.add_message(self.conn, ticket['id'], 'user', 'img:esc', 'Вот скриншот ошибки оплаты', NOW + 2,
+                              media_descriptor={'kind': 'image', 'file_id': 'f2', 'mime': 'image/jpeg', 'size': len(jpeg)})
+        job = media.claim(self.conn, NOW + 3)
+        media.save_result(self.conn, job['key'], {'kind': 'image', 'image_url': img_url, 'text': ''}, NOW + 3)
+        media.finish(self.conn, job['key'], NOW + 3)
+        photos = []
+        async def send_photo(chat, photo, caption=None):
+            photos.append((chat, photo.data, caption))
+        self.bot.send_photo = send_photo
+        async def escalate_with_reply(context):
+            return {'scope': 'support', 'reply': 'Скриншот передан сотруднику, скоро проверим.',
+                    'escalate': True, 'escalate_reason': 'Нужно посмотреть скриншот оплаты'}
+        self.shop.call_assistant = escalate_with_reply
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 10))
+        self.assertTrue(any(m[0] == 7 and 'Скриншот передан сотруднику' in m[1] for m in self.bot.sent))
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0][0], 1)
+        self.assertEqual(photos[0][1], jpeg)
 
 
 if __name__ == '__main__':

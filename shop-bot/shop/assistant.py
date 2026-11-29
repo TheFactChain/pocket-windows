@@ -13,7 +13,7 @@ REPORT_ID = re.compile(r'[a-f0-9]{32}\Z')
 TOKEN = re.compile(r'[A-Za-z0-9_-]{32}\Z')
 SECRET_KEY = re.compile(r'token|password|passwd|secret|credential|api[_-]?key|private[_-]?key|session[ _-]?key|authorization|^auth$|cookie', re.I)
 STAFF_REQUEST = re.compile(r'\b(?:переда[йт][\w]*|позов[\w]*|зови|соедин[\w]*|приглас[\w]*|хочу\s+поговорить|нужен|нужна)\b.{0,60}\b(?:руководител[\w]*|начальник[\w]*|админ[\w]*|владел[\w]*|сотрудник[\w]*|человек[\w]*|даниил[\w]*)\b', re.I)
-ORDER_REFERENCE = re.compile(r'\bзаказ(?:а|у)?\s*[№#]?\s*([0-9a-f]{8})(?!\w)', re.I)
+ORDER_REFERENCE = re.compile(r'\bзаказ(?:а|у|ом|е)?\s*[№#]?\s*([0-9a-f]{8})(?!\w)', re.I)
 REQUEST_INTENT = (r'(?<!не )\b(?:хочу|прошу|требую|оформи(?:те)?|сделай(?:те)?|мне\s+можно|можно\s+мне|нуж(?:ен|на))\b'
                   r'[^.!?]{0,100}\b')
 PAYMENT_WORD = r'(?:деньги|оплату|сумму|плат[её]ж|средства)'
@@ -29,14 +29,20 @@ REPLACEMENT_REQUEST = re.compile(
 
 PROXY_COMPLAINT = re.compile(
     r'не\s+(?:работа|подключ|откры|гру|гуз|пуска|гоня)|прокси\s+не\b|не\s+т(?:от|а|у|ой)\b|'
-    r'отвал|ошибк|connection|failed|error|стран|гео|локац|хостинг|'
+    r'отвал|ошибк[а-яё]*\s+(?:прокси|подключен|сет[иь]|соединен|авторизац|407|502|503|504|socks|http)|'
+    r'connection|failed|error|таймаут|timeout|\bстран(?:[аеуы]|ой|ою|ам|ами|ах)\b|гео|локац|хостинг|'
     r'datacenter|резидент|whois|asn\b|ipinfo|ip2location|\bip\b|айпи|скорост|пинг|тормоз|медлен|китай|лага', re.I)
 PROXY_CHECK_TTL = 300
-UNKNOWN_REPLY = re.compile(r'не\s+могу\s+(?:подтверд|провер|назва|сказа|ответ)|нет\s+(?:подтвержд[её]нн|информац)|не\s+(?:известн|указан)', re.I)
+UNKNOWN_REPLY = re.compile(
+    r'\bне\s+могу\s+(?:подтверд|провер|назва|сказа|ответ)'
+    r'|\bнет\s+(?:подтвержд[её]нн|информац)'
+    r'|\b(?:мне|нам|точно|пока)\s+не\s+известн', re.I)
 
 HANDOFF_REPLY = re.compile(
-    r'\b(?:передал[аи]?|передам|передаю|передано|передадим|переда[её]м|перенаправ[а-яё]+|уточню)\b'
+    r'\b(?:передал[аи]?|передам|передаю|передадим|переда[её]м|перенаправ[а-яё]+|уточню)\b'
     r'.{0,80}\b(?:админ[а-яё]*|руководител[а-яё]*|владел[а-яё]*|разработчик[а-яё]*|сотрудник[а-яё]*)\b', re.I | re.S)
+_FULL_EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}')
+_FULL_PHONE = re.compile(r'\+?\d[\d\s()-]{6,}\d')
 
 
 def _redact_value(value):
@@ -291,7 +297,7 @@ def add_message(conn, ticket_id, role, source_key, text, now, image_id='', media
                     conn.execute('UPDATE support_messages SET text=text||? WHERE source_key=?',
                                  ('\nВложение не принято: допустимы фото до 8 МБ и аудио до 3 минут; частые вложения временно ограничены.', source_key))
             conn.execute('INSERT INTO support_jobs(ticket_id,revision,due_at) VALUES (?,1,?) '
-                         'ON CONFLICT(ticket_id) DO UPDATE SET revision=revision+1,due_at=excluded.due_at,attempts=0', (ticket_id, now + 3))
+                         'ON CONFLICT(ticket_id) DO UPDATE SET revision=revision+1,due_at=excluded.due_at,attempts=0', (ticket_id, now + 6))
     return bool(added)
 
 
@@ -635,36 +641,69 @@ def close_resolved(conn, ticket_id, revision, now):
         if not can_send(conn, ticket_id, revision):
             return None
         ticket = tickets.by_id(conn, ticket_id)
-        if ticket['assistant_mode'] != 'auto' or conn.execute(
-                "SELECT 1 FROM orders WHERE user_id=? AND status IN ('paid','taken','review','disputed') LIMIT 1", (ticket['user_id'],)).fetchone():
+        if ticket['assistant_mode'] != 'auto':
+            return None
+        order = _support_order(conn, ticket, now)
+        if order and order['status'] in ('paid', 'taken', 'review', 'disputed'):
             return None
         conn.execute("UPDATE tickets SET status='closed',closed_at=? WHERE id=?", (now, ticket_id))
         return tickets.by_id(conn, ticket_id)
 
 
-def _support_order(conn, ticket):
-    buyer_messages = conn.execute(
-        "SELECT text FROM support_messages WHERE ticket_id=? AND role='user' ORDER BY id DESC", (ticket['id'],))
-    referenced = next((match[1] for item in buyer_messages if (match := ORDER_REFERENCE.search(item['text']))), None)
+def _proxy_state(row, now):
+    if row['status'] != 'active':
+        return row['status']
+    return 'expired' if row['ends_at'] <= now else 'soon' if row['ends_at'] - now < 7 * 86400 else 'active'
+
+
+def _support_order(conn, ticket, now=None):
+    now = int(time.time()) if now is None else now
+    recent = conn.execute(
+        "SELECT role, text FROM support_messages WHERE ticket_id=? AND source_key NOT LIKE 'assistant:consultation:%' "
+        'ORDER BY id DESC LIMIT 18', (ticket['id'],)).fetchall()
+    candidates = []
+    for item in recent:
+        if item['role'] == 'user':
+            candidates.extend(match[1] for match in ORDER_REFERENCE.finditer(item['text']))
+    if ticket['order_id']:
+        candidates.append(ticket['order_id'])
     subject = ORDER_REFERENCE.match(ticket['subject'])
-    order_id = referenced or ticket['order_id'] or (subject[1] if subject else None)
-    now = int(time.time())
-    if not order_id:
-        # The buyer rarely types the order number: one live proxy order, else the latest delivery of the month.
-        live = [row[0] for row in conn.execute(
-            'SELECT DISTINCT o.id FROM orders o JOIN proxies p ON p.user_id=o.user_id AND '
-            '(p.order_id=o.id OR p.id IN (SELECT proxy_id FROM order_proxies WHERE order_id=o.id)) '
-            'WHERE o.user_id=? AND p.ends_at>?', (ticket['user_id'], now))]
-        latest = conn.execute('SELECT id FROM orders WHERE user_id=? AND delivered_at>? ORDER BY delivered_at DESC LIMIT 1',
-                              (ticket['user_id'], now - 30 * 86400)).fetchone()
-        order_id = live[0] if len(live) == 1 else latest[0] if latest else None
-    if not order_id:
-        return None
-    row = conn.execute('SELECT id,sku,title,status,source,paid_at,delivered_at,amount_kop,qty FROM orders WHERE id=? AND user_id=?',
-                       (order_id.lower(), ticket['user_id'])).fetchone()
+    if subject:
+        candidates.append(subject[1])
+    row = None
+    for oid in candidates:
+        found = conn.execute(
+            'SELECT id,user_id,sku,title,status,source,paid_at,delivered_at,amount_kop,qty FROM orders WHERE id=?',
+            (oid.lower(),)).fetchone()
+        if found is None:
+            continue  # unmatched hex ID: fall back cleanly
+        if found['user_id'] != ticket['user_id']:
+            return None  # explicit foreign order reference
+        row = found
+        break
     if row is None:
-        return None
+        # Prefer newest active undelivered order, then one live proxy order, else latest delivery of the month.
+        active = conn.execute(
+            "SELECT id FROM orders WHERE user_id=? AND status IN ('paid','taken','review') "
+            'ORDER BY COALESCE(paid_at, created_at) DESC, created_at DESC LIMIT 1', (ticket['user_id'],)).fetchone()
+        order_id = active[0] if active else None
+        if not order_id:
+            live = [r[0] for r in conn.execute(
+                'SELECT DISTINCT o.id FROM orders o JOIN proxies p ON p.user_id=o.user_id AND '
+                '(p.order_id=o.id OR p.id IN (SELECT proxy_id FROM order_proxies WHERE order_id=o.id)) '
+                "WHERE o.user_id=? AND p.status!='closed' AND p.ends_at>?", (ticket['user_id'], now))]
+            latest = conn.execute('SELECT id FROM orders WHERE user_id=? AND delivered_at>? ORDER BY delivered_at DESC LIMIT 1',
+                                  (ticket['user_id'], now - 30 * 86400)).fetchone()
+            order_id = live[0] if len(live) == 1 else latest[0] if latest else None
+        if not order_id:
+            return None
+        row = conn.execute(
+            'SELECT id,user_id,sku,title,status,source,paid_at,delivered_at,amount_kop,qty FROM orders WHERE id=? AND user_id=?',
+            (order_id.lower(), ticket['user_id'])).fetchone()
+        if row is None:
+            return None
     order = dict(row)
+    order.pop('user_id', None)
     order['paid_rub'] = order.pop('amount_kop') / 100
     order['refunded_rub'] = (conn.execute('SELECT COALESCE(SUM(amount_kop),0) FROM shop_refunds WHERE order_id=?',
                                           (order['id'],)).fetchone()[0] or 0) / 100
@@ -677,7 +716,7 @@ def _support_order(conn, ticket):
         order['ordered_country'] = youproxy.COUNTRIES[country].split(' ', 1)[1] if country else None
         order['ordered_days'] = plan[1] if plan else youproxy.DAYS if country else None
         order['access_ends_at'] = conn.execute(
-            'SELECT MIN(ends_at) FROM proxies WHERE user_id=? AND '
+            "SELECT MIN(ends_at) FROM proxies WHERE user_id=? AND status!='closed' AND "
             '(order_id=? OR id IN (SELECT proxy_id FROM order_proxies WHERE order_id=?))',
             (ticket['user_id'], order['id'], order['id'])).fetchone()[0]
         if order['access_ends_at']:
@@ -689,11 +728,12 @@ def context(conn, ticket_id):
     ticket = tickets.by_id(conn, ticket_id)
     if ticket is None:
         raise ValueError('unknown ticket')
+    now = int(time.time())
     messages = [dict(row) for row in conn.execute(
-        "SELECT id,role,text,image_id FROM support_messages WHERE ticket_id=? AND source_key NOT LIKE 'assistant:consultation:%' "
+        "SELECT id,role,text,image_id,created_at FROM support_messages WHERE ticket_id=? AND source_key NOT LIKE 'assistant:consultation:%' "
         'ORDER BY id DESC LIMIT 18', (ticket_id,))][::-1]
     history = [dict(row) for row in conn.execute(
-        'SELECT m.role,m.text,m.ticket_id FROM support_messages m JOIN tickets t ON t.id=m.ticket_id '
+        'SELECT m.role,m.text,m.ticket_id,m.created_at FROM support_messages m JOIN tickets t ON t.id=m.ticket_id '
         "WHERE t.user_id=? AND t.id!=? AND m.source_key NOT LIKE 'assistant:consultation:%' "
         'ORDER BY m.id DESC LIMIT 12', (ticket['user_id'], ticket_id))][::-1]
     saved_advice = _state(conn, 'assistant-advice:%d' % ticket_id).get('items', [])
@@ -705,7 +745,9 @@ def context(conn, ticket_id):
             last_consultation['answer_pending'] = True
         if previous.get('kind') == 'bug':
             last_consultation['evidence'] = previous.get('evidence', {})
-    memory = _state(conn, 'assistant-memory:%d' % ticket['user_id']).get('summary', '')
+    memory_state = _state(conn, 'assistant-memory:%d' % ticket['user_id'])
+    memory = memory_state.get('summary', '')
+    memory_updated_at = memory_state.get('updated_at') if memory else None
     advice = [{key: item[key] for key in ('question', 'advice', 'through_message_id', 'image_url') if key in item} for item in
               saved_advice]
     for item in advice[:-1]:
@@ -719,7 +761,7 @@ def context(conn, ticket_id):
     reports = []
     for row in conn.execute('SELECT data,created_at FROM support_reports WHERE ticket_id=? AND user_id=? ORDER BY created_at DESC LIMIT 2', (ticket_id, ticket['user_id'])):
         data = json.loads(row['data'])
-        reports.append(dict(data, received_at=row['created_at']))
+        reports.append(dict(data, received_at=row['created_at'], age_hours=round(max(0, now - row['created_at']) / 3600, 1)))
     orders = [dict(row) for row in conn.execute('SELECT id,title,status,created_at,paid_at,delivered_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 5', (ticket['user_id'],))]
     catalog = [dict(row) for row in conn.execute(
         "SELECT p.sku,p.title,p.price_kop,p.description,p.details,p.includes,p.period,p.delivery,p.steps,p.notes "
@@ -730,8 +772,7 @@ def context(conn, ticket_id):
         item['delivery'] = texts.delivery_text(item)
         for key in ('description', 'details', 'includes', 'period', 'delivery', 'steps', 'notes'):
             item[key] = item[key][:2000]
-    identity = supervisor.agent_context(conn, ticket['user_id'], int(time.time()))
-    now = int(time.time())
+    identity = supervisor.agent_context(conn, ticket['user_id'], now)
     terms_row = conn.execute(
         'SELECT accepted_at, versions FROM terms_acceptance WHERE user_id=? ORDER BY accepted_at DESC LIMIT 1',
         (ticket['user_id'],)).fetchone()
@@ -741,30 +782,37 @@ def context(conn, ticket_id):
     user_proxies = [{
         'id': row['id'], 'sku': row['sku'],
         'label': re.sub(r',?\s*\b(?:\d{1,3}\.){3}\d{1,3}\b', '', row['label'] or '').strip(' ,'),
-        'status': row['status'], 'ends_at': row['ends_at'],
+        'status': row['status'], 'state': _proxy_state(row, now),
+        'ends_at': row['ends_at'], 'days_left': max(0, (row['ends_at'] - now) // 86400) if row['ends_at'] else 0,
+        'order_id': row['order_id'],
     } for row in conn.execute(
-        "SELECT id, sku, label, status, ends_at FROM proxies WHERE user_id=? AND status!='closed' ORDER BY ends_at DESC LIMIT 10",
+        "SELECT id, sku, label, status, ends_at, order_id FROM proxies WHERE user_id=? AND status!='closed' ORDER BY ends_at DESC LIMIT 10",
         (ticket['user_id'],))]
     user_row = conn.execute('SELECT name, username, email, receipt_email FROM users WHERE id=?', (ticket['user_id'],)).fetchone()
     known_pii = []
     if user_row:
-        for field in ('username', 'email', 'receipt_email'):
+        uname = (user_row['username'] or '').strip().lstrip('@')
+        if len(uname) >= 5:
+            known_pii.append(uname)
+        for field in ('email', 'receipt_email'):
             val = (user_row[field] or '').strip()
-            if len(val) >= 3:
+            if val and (len(val) >= 5 or _FULL_EMAIL.fullmatch(val) or _FULL_PHONE.fullmatch(val)):
                 known_pii.append(val)
-                if '@' in val and len(val.split('@', 1)[0]) >= 3:
-                    known_pii.append(val.split('@', 1)[0])
+                if '@' in val:
+                    local = val.split('@', 1)[0]
+                    if len(local) >= 5:
+                        known_pii.append(local)
         name_val = (user_row['name'] or '').strip()
-        if len(name_val) >= 3:
+        if len(name_val) >= 5 or _FULL_PHONE.fullmatch(name_val):
             known_pii.append(name_val)
-            known_pii.extend(w for w in name_val.split() if len(w) >= 4)
-    for ans_row in conn.execute("SELECT answer FROM orders WHERE user_id=? AND answer != '' ORDER BY created_at DESC LIMIT 5", (ticket['user_id'],)):
-        ans = (ans_row['answer'] or '').strip()
-        if len(ans) >= 4:
-            known_pii.append(ans)
-    pii_patterns = [re.compile(re.escape(lit), re.I) for lit in sorted(set(known_pii), key=len, reverse=True)]
+        known_pii.extend(w for w in name_val.split() if len(w) >= 5)
+    pii_patterns = [re.compile(r'(?<!\w)' + re.escape(lit) + r'(?!\w)', re.I)
+                    for lit in sorted(set(known_pii), key=len, reverse=True)]
+    skip_pii = {'id', 'sku', 'status', 'role', 'type', 'image_url', 'source', 'report_id', 'order_id', 'catalog', 'shared_knowledge'}
 
     def _scrub_known(value):
+        if not pii_patterns:
+            return value
         if isinstance(value, str):
             out = value
             for pat in pii_patterns:
@@ -773,15 +821,18 @@ def context(conn, ticket_id):
         if isinstance(value, list):
             return [_scrub_known(item) for item in value]
         if isinstance(value, dict):
-            return {k: (v if k in ('id', 'sku', 'status', 'role', 'type', 'image_url') else _scrub_known(v)) for k, v in value.items()}
+            return {k: (v if k in skip_pii else _scrub_known(v)) for k, v in value.items()}
         return value
 
     result = _scrub_known(_redact_value({
-        'ticket_id': ticket_id, 'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
+        'now': now, 'ticket_id': ticket_id, 'ticket_subject': ticket['subject'],
+        'agent': identity, 'shared_knowledge': supervisor.shared_notes(conn),
         'attachments': attachments,
-        'messages': messages, 'history': history[-4:], 'customer_memory': memory, 'owner_advice': advice,
+        'messages': messages, 'history': history[-4:],
+        'customer_memory': memory, 'customer_memory_updated_at': memory_updated_at,
+        'owner_advice': advice,
         'last_consultation': last_consultation, 'reports': reports, 'orders': orders, 'catalog': catalog,
-        'support_order': _support_order(conn, ticket),
+        'support_order': _support_order(conn, ticket, now),
         'terms_accepted': bool(terms_row),
         'terms_accepted_at': terms_row['accepted_at'] if terms_row else None,
         'isp_queue': dict(isp_q) if isp_q else None,
@@ -789,7 +840,7 @@ def context(conn, ticket_id):
         'bot_turns': consecutive_bot_turns(conn, ticket_id),
     }))
     # Keep the newest question and report within the runtime's request limit; full history remains in SQLite.
-    for name, keep in (('history', 0), ('messages', 2), ('catalog', 1), ('reports', 1)):
+    for name, keep in (('history', 0), ('reports', 1), ('messages', 2), ('catalog', 1)):
         while len(result[name]) > keep and len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 450 * 1024:
             result[name].pop(0 if name in ('history', 'messages') else -1)
     return result
@@ -814,9 +865,11 @@ def validate_answer(answer, scoped_context):
         raise ValueError('empty or too long assistant answer')
     if '"scope":' in text and '"escalate_reason":' in text:
         raise ValueError('raw json envelope leaked into reply')
-    if scope != 'support':
+    if scope == 'offtopic':
         text = ('Помогаю с товарами магазина, их подключением и заказами: Pocket Windows, прокси, '
                 'подключение тарифов и консультации. Опиши вопрос по ним.')
+        memory = ''
+    elif scope == 'abuse':
         memory = ''
     bug = answer.get('bug')
     validated = None
@@ -842,12 +895,17 @@ def validate_answer(answer, scoped_context):
             if attention.get('same_decision') is True:
                 checked_attention['same_decision'] = True
     messages = scoped_context.get('messages', [])
-    latest = messages[-1] if messages else {}
-    confirmation = latest.get('text', '').lower()
+    burst = list(_unanswered_messages(messages))[::-1]
+    confirmation = '\n'.join(item.get('text', '') for item in burst).strip().lower()
     resolved = bool(scope == 'support' and answer.get('resolved') and not validated and not checked_attention
-                    and latest.get('role') == 'user' and len(confirmation) <= 300 and '?' not in confirmation
-                    and not re.search(r'\b(?:не|но|однако|пока|снова|как|почему|где|когда|ещ[её])\b', confirmation)
-                    and re.search(r'\b(?:вс[её]\s+работает|заработал[оа]?|получилось|проблема\s+решена|можно\s+закрывать|закрывайте|понял[а]?,?\s*спасибо|принял[а]?,?\s*спасибо|вс[её]\s+понятно)\b', confirmation))
+                    and burst and len(confirmation) <= 300 and '?' not in confirmation
+                    and not re.search(
+                        r'\b(?:не(?!\s+(?:нужн[оаы]?|надо|требует\w*)\b(?!\s+закрыва))|но|однако|пока|снова|как|почему|где|когда|ещ[её])\b',
+                        confirmation)
+                    and re.search(
+                        r'\b(?:вс[её]\s+работает|заработал[оаи]?|проблема\s+решена|вопрос\s+реш[её]н|'
+                        r'можно\s+закрывать|закрывайте|понял[а]?,?\s*спасибо|принял[а]?,?\s*спасибо)\b',
+                        confirmation))
     return {'reply': text, 'bug': validated, 'scope': scope, 'attention': checked_attention,
             'resolved': resolved, 'memory': redact(memory)[:2500],
             'escalate': bool(answer.get('escalate', False)), 'escalate_reason': redact(str(answer.get('escalate_reason') or ''))[:400]}
