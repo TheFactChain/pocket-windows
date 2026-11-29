@@ -1181,13 +1181,13 @@ def mark_renew_sent(conn, order_id):
 def unannounced(conn):
     """Orders the owner has no card for yet: the card could not be sent when the payment arrived."""
     return conn.execute("SELECT * FROM orders WHERE card_msg IS NULL AND (status IN (?,?) "
-                        "OR (status=? AND (sku=? OR (sku=? AND source LIKE 'isp:%'))))",
+                        "OR (status=? AND (sku IN (?,'antigravity-app','antigravity-key') OR (sku=? AND source LIKE 'isp:%'))))",
                         (PAID, REVIEW, DELIVERED, seed.WINDOWS_PRO_SKU, youproxy.SKU)).fetchall()
 
 
 def pending_activations(conn):
     """A paid key still needs delivery if the process stopped before it reached the outbox."""
-    return conn.execute('SELECT * FROM orders WHERE sku=? AND status IN (?,?) ORDER BY created_at',
+    return conn.execute("SELECT * FROM orders WHERE sku IN (?,'antigravity-app','antigravity-key') AND status IN (?,?) ORDER BY created_at",
                         (seed.WINDOWS_PRO_SKU, PAID, TAKEN)).fetchall()
 
 
