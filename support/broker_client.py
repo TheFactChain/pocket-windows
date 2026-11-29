@@ -5,27 +5,32 @@ import time
 
 
 def extract_json_object(text):
-    """Parse a JSON object robustly even if wrapped in markdown fences or brief prose."""
+    """Parse a JSON object robustly even if wrapped in markdown fences, raw newlines, or missing opening prefix."""
     if not isinstance(text, str):
         raise ValueError('missing model text')
     cleaned = text.strip()
     if cleaned.startswith('```'):
         cleaned = cleaned.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
-    try:
-        obj = json.loads(cleaned)
-        if isinstance(obj, dict):
-            return obj
-    except ValueError:
-        pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(cleaned):
-        if ch == '{':
+    for candidate in (cleaned, ('{"reply":"' + cleaned) if (not cleaned.startswith('{') and cleaned.endswith('}') and '"scope":' in cleaned) else ''):
+        if not candidate:
+            continue
+        for strict in (True, False):
             try:
-                obj, _ = decoder.raw_decode(cleaned, idx)
+                obj = json.loads(candidate, strict=strict)
                 if isinstance(obj, dict):
                     return obj
             except ValueError:
-                continue
+                pass
+    for strict in (True, False):
+        decoder = json.JSONDecoder(strict=strict)
+        for idx, ch in enumerate(cleaned):
+            if ch == '{':
+                try:
+                    obj, _ = decoder.raw_decode(cleaned, idx)
+                    if isinstance(obj, dict):
+                        return obj
+                except ValueError:
+                    continue
     raise ValueError('model did not return a JSON object')
 
 

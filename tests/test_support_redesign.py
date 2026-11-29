@@ -56,6 +56,12 @@ class SupportRedesignTests(unittest.TestCase):
     def test_extract_json_object_handles_fences_and_prose(self):
         self.assertEqual(broker_client.extract_json_object('```json\n{"reply":"ok","scope":"support"}\n```')['reply'], 'ok')
         self.assertEqual(broker_client.extract_json_object('Ответ:\n{"reply":"да","scope":"support"}\nГотово.')['reply'], 'да')
+        broken = 'Абзац 1.\n\nАбзац 2?","scope":"support","bug":null,"attention":null,"resolved":false,"memory":"ok","escalate":false,"escalate_reason":""}'
+        parsed = broker_client.extract_json_object(broken)
+        self.assertEqual(parsed['reply'], 'Абзац 1.\n\nАбзац 2?')
+        self.assertEqual(parsed['scope'], 'support')
+        with self.assertRaises(ValueError):
+            assistant.validate_answer({'scope': 'support', 'bug': None, 'reply': broken}, {'reports': []})
 
     def test_zip_report_ingestion_extracts_logs_and_blocks_traversal(self):
         ticket, _ = tickets.for_message(self.conn, 10, 'ZIP test', NOW)

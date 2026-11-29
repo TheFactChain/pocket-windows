@@ -812,6 +812,8 @@ def validate_answer(answer, scoped_context):
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(cleaned)).strip()
     if not text or len(text) > 2000:  # the prompt asks for 1500; Telegram allows 4096
         raise ValueError('empty or too long assistant answer')
+    if '"scope":' in text and '"escalate_reason":' in text:
+        raise ValueError('raw json envelope leaked into reply')
     if scope != 'support':
         text = ('Помогаю с товарами магазина, их подключением и заказами: Pocket Windows, прокси, '
                 'подключение тарифов и консультации. Опиши вопрос по ним.')

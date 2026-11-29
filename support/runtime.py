@@ -131,7 +131,8 @@ def _ask(context, system, inference_key, agent_factory, role, kb_dir=None):
         if role == 'customer' and state['draft_reply']:
             parsed = {'reply': state['draft_reply'], 'scope': 'support', 'bug': None, 'attention': None,
                       'resolved': False, 'memory': '', 'escalate': True, 'escalate_reason': state['escalate_reason']}
-        elif role == 'customer' and text.strip() and not text.lstrip().startswith('{'):
+        elif (role == 'customer' and text.strip() and not text.lstrip().startswith('{')
+              and '"scope":' not in text and '"escalate_reason":' not in text):
             parsed = {'reply': text.strip()[:1400], 'scope': 'support', 'bug': None, 'attention': None,
                       'resolved': False, 'memory': '', 'escalate': False, 'escalate_reason': ''}
         else:
