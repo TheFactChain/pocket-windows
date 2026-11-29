@@ -443,6 +443,7 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
             'ow:o:%d:2:1' % ticket['id'],
             'ow:w:%d:2' % ticket['id'],
             'ow:h:%d:2' % ticket['id'],
+            'ow:d:%d:2' % ticket['id'],
             'https://t.me/c/1/77',
             'ow:f:%d:2' % ticket['id'],
         ])
@@ -477,6 +478,31 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.on_owner_button(Target(user_id=1, data='ow:h:%d:2' % ticket['id']))
         self.assertEqual(tickets.by_id(self.conn, ticket['id'])['assistant_mode'], 'human')
         self.assertEqual(assistant.waiting_consultations(self.conn), [])
+
+    async def test_dismiss_button_clears_consultation_without_messaging_buyer_and_blocks_repeat_handoff_card(self):
+        ticket = self.linked()
+        tid = ticket['id']
+        await self.ask_owner(ticket, 'Передай руководителю')
+        sent_to_buyer = len([m for m in self.bot.sent if m[0] == 7])
+        await self.shop.on_owner_button(Target(user_id=1, data='ow:d:%d:2' % tid))
+        self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'auto')
+        self.assertIsNone(assistant.claim_job(self.conn, NOW + 30))
+        self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), sent_to_buyer)
+        # After owner advice, even a model HANDOFF_REPLY must NOT open a second DM card.
+        assistant.add_message(self.conn, tid, 'user', 'u:again', 'Позови руководителя', NOW + 40)
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 50))
+        owner_cards_before = len([m for m in self.bot.sent if m[0] == 1])
+        mapping = assistant.mapping_for(self.conn, tid, assistant.consultation_state(self.conn, tid)['request'])
+        assistant.accept_owner_advice(self.conn, mapping, 1, 'Я ему уже всё в ЛС выдал', NOW + 55)
+        async def stubborn_handoff(context):
+            return {'scope': 'support', 'reply': 'Передам вопрос сотруднику.'}
+        self.shop.call_assistant = stubborn_handoff
+        for t in (NOW + 60, NOW + 100, NOW + 170):
+            self.shop.now = lambda v=t: v
+            job = assistant.claim_job(self.conn, t)
+            if job:
+                await self.shop.answer_with_assistant(job)
+        self.assertEqual(len([m for m in self.bot.sent if m[0] == 1]), owner_cards_before)
 
     async def test_owner_answers_several_questions_in_one_chat_message(self):
         first = self.linked()

@@ -31,6 +31,7 @@ def for_message(conn, user_id, subject, now):
                            (user_id, now - REOPEN_DAYS * 86400)).fetchone()
         if row is not None:
             conn.execute("UPDATE tickets SET status='open', closed_at=NULL, nudged=0, assistant_mode='auto' WHERE id=?", (row['id'],))
+            conn.execute('UPDATE support_jobs SET processed_revision=revision, lease_until=0, attempts=0 WHERE ticket_id=?', (row['id'],))
             return by_id(conn, row['id']), 'reopened'
         cursor = conn.execute("INSERT INTO tickets(user_id, status, created_at, subject) VALUES (?, 'open', ?, ?)", (user_id, now, subject[:200]))
         return by_id(conn, cursor.lastrowid), 'new'
@@ -77,6 +78,7 @@ def reopen(conn, ticket_id, now):
         if row is None or row['status'] != 'closed' or row['topic_deleted']:
             return None
         conn.execute("UPDATE tickets SET status='open', closed_at=NULL, nudged=0, assistant_mode='auto' WHERE id=?", (ticket_id,))
+        conn.execute('UPDATE support_jobs SET processed_revision=revision, lease_until=0, attempts=0 WHERE ticket_id=?', (ticket_id,))
         return by_id(conn, ticket_id)
 
 

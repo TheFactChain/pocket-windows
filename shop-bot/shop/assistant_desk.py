@@ -346,11 +346,11 @@ class AssistantDesk:
                 facts = self._draft_facts(scoped, check or raw.get('proxy_check'))
                 await self.post_draft_card(tid, revision, answer['reply'], why, facts)
                 return await self.db(assistant.finish_job, tid, revision)
-            if answer.get('escalate') and not repeated and not reason:
-                through = max((item.get('through_message_id', 0) for item in scoped.get('owner_advice', [])), default=0)
-                latest_user = next((item.get('id', 0) for item in reversed(scoped.get('messages', [])) if item['role'] == 'user'), 0)
-                if not through or latest_user > through:
-                    reason = answer.get('escalate_reason') or 'Требуется совет владельца.'
+            through = max((item.get('through_message_id', 0) for item in scoped.get('owner_advice', [])), default=0)
+            latest_user = next((item.get('id', 0) for item in reversed(scoped.get('messages', [])) if item['role'] == 'user'), 0)
+            already_advised = bool(through and latest_user and latest_user <= through)
+            if answer.get('escalate') and not repeated and not reason and not already_advised:
+                reason = answer.get('escalate_reason') or 'Требуется совет владельца.'
             if reason or answer['bug'] or answer['attention']:
                 evidence = answer['bug'] or answer['attention'] or {}
                 kind = 'bug' if answer['bug'] else evidence.get('kind', 'consultation')
@@ -371,7 +371,7 @@ class AssistantDesk:
             if assistant.HANDOFF_REPLY.search(answer['reply']):
                 if job['attempts'] < 2:
                     return await self.db(assistant.retry_job, tid, revision, self.now())
-                if not repeated:
+                if not repeated and not already_advised:
                     await self.send_out('staff:%d:%d' % (tid, revision), 'text',
                                         {'chat': ticket['user_id'], 'text': WAIT_NOTICE})
                     await self.request_owner_advice(tid, revision, 'Агент пообещал передать вопрос сотруднику без явной эскалации.')
@@ -605,6 +605,7 @@ class AssistantDesk:
             short = label[:36] + ('…' if len(label) > 36 else '')
             rows.append([('%d. %s' % (idx + 1, short), 'ow:o:%d:%d:%d' % (tid, request, idx))])
         rows.append([('✍️ Свой ответ', 'ow:w:%d:%d' % (tid, request)), ('🙋 Отвечу сам', 'ow:h:%d:%d' % (tid, request))])
+        rows.append([('✅ Уже решено (не писать)', 'ow:d:%d:%d' % (tid, request))])
         if link:
             rows.append([('↗️ Открыть тему', link)])
         if state.get('kind') == 'bug' or card.get('fix'):
@@ -696,6 +697,12 @@ class AssistantDesk:
                 await self.db(assistant.set_mode, tid, 'human', self.now())
             await call.answer('Агент отключён в этой теме, отвечай клиенту сам.')
             await self.close_owner_card(tid, request, 'Отвечаю сам')
+            await self.refresh_ticket(tickets.by_id(self.conn, tid))
+        elif action == 'd':
+            async with self.assistant_lock:
+                dismissed = await self.db(assistant.dismiss_consultation, mapping, owner, self.now())
+            await call.answer('Снято, клиенту ничего не отправляем.' if dismissed else 'Уже не актуально.')
+            await self.close_owner_card(tid, request, 'Решено (не пишем)')
             await self.refresh_ticket(tickets.by_id(self.conn, tid))
 
     async def send_fix_task(self, owner, tid, request):

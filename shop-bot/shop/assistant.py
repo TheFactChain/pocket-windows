@@ -556,6 +556,22 @@ def accept_owner_advice(conn, mapping, owner, advice, now, image_url=None):
         return True
 
 
+def dismiss_consultation(conn, mapping, owner, now):
+    """Owner already handled the buyer outside the bot: close the question silently and keep the bot ready for new messages."""
+    if not mapping or mapping.get('owner') != owner:
+        return False
+    tid, request = mapping['ticket_id'], mapping['request']
+    with tx(conn):
+        state = consultation(conn, tid, request)
+        if state is None or state['owner'] != owner:
+            return False
+        state['status'] = 'dismissed'
+        _save_state(conn, 'assistant-consultation:%d' % tid, state)
+        conn.execute("UPDATE tickets SET assistant_mode='auto' WHERE id=?", (tid,))
+        conn.execute('UPDATE support_jobs SET processed_revision=revision,lease_until=0,attempts=0 WHERE ticket_id=?', (tid,))
+        return True
+
+
 def pending_owner_advice(conn, ticket_id):
     items = _state(conn, 'assistant-advice:%d' % ticket_id).get('items', [])
     return bool(items and items[-1].get('response_pending'))
