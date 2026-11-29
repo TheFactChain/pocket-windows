@@ -391,6 +391,8 @@ class AssistantDesk:
             if not assistant.can_send(self.conn, tid, revision):
                 return False
             await self.db(assistant.set_mode, tid, 'human', self.now())
+        await self.db(tickets.mark_nudged, tid)
+        await self.db(tickets.kv_set, 'nudge-sent:%d' % tid, self.now())
         ticket = tickets.by_id(self.conn, tid)
         await self.refresh_ticket(ticket)
         owner = self.cfg.get('bug_admin')

@@ -319,13 +319,14 @@ class AssistantStateTests(unittest.TestCase):
     def test_diagnostic_steps_are_readable_and_keep_exact_codes(self):
         answer = assistant.validate_answer({
             'scope': 'support', 'bug': None,
-            'reply': '**Открой «Подключения»**\n\nОшибка: `PROXY_CONFIG_INVALID` — профиль не принят.\n'
+            'reply': '**Открой «Подключения»**\n\n\nОшибка: `PROXY_CONFIG_INVALID` — профиль не принят.\n'
                      'Справка: https://t.me/FactChainStore_bot\nBearer top-secret-token',
         }, {'reports': []})
         lines = answer['reply'].splitlines()
         self.assertEqual(lines[0], 'Открой «Подключения»')
-        self.assertIn('PROXY_CONFIG_INVALID', lines[1])
-        self.assertEqual(lines[2], 'Справка: https://t.me/FactChainStore_bot')
+        self.assertEqual(lines[1], '')
+        self.assertIn('PROXY_CONFIG_INVALID', lines[2])
+        self.assertEqual(lines[3], 'Справка: https://t.me/FactChainStore_bot')
         self.assertNotIn('—', answer['reply'])
         self.assertNotIn('top-secret-token', answer['reply'])
 

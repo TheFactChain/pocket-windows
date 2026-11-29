@@ -73,10 +73,11 @@ class TicketTests(unittest.TestCase):
         self.assertEqual([t['id'] for t in tickets.waiting(self.conn, NOW + 15 * 60, 15)], [ticket['id']])
         tickets.mark_nudged(self.conn, ticket['id'])
         self.assertEqual(tickets.waiting(self.conn, NOW + 99 * 60, 15), [])
-        tickets.note_in(self.conn, ticket['id'], NOW + 3600)  # a new message starts a new wait
-        self.assertEqual(len(tickets.waiting(self.conn, NOW + 3600 + 15 * 60, 15)), 1)
-        tickets.note_out(self.conn, ticket['id'], NOW + 3600 + 60)
+        tickets.note_in(self.conn, ticket['id'], NOW + 3600)  # follow-up during the same wait does not re-arm nudges
         self.assertEqual(tickets.waiting(self.conn, NOW + 3600 + 15 * 60, 15), [])
+        tickets.note_out(self.conn, ticket['id'], NOW + 3600 + 60)
+        tickets.note_in(self.conn, ticket['id'], NOW + 7200)  # new wait after a reply arms again
+        self.assertEqual(len(tickets.waiting(self.conn, NOW + 7200 + 15 * 60, 15)), 1)
 
     def test_old_closed_topics_are_listed_for_removal_once(self):
         ticket, _ = self.new()

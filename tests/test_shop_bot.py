@@ -1330,6 +1330,12 @@ class SupportDesk(unittest.TestCase):
         self.assertEqual(len(self.fake.sent), before + 1)
         self.assertIn('tg://user?id=1', self.fake.sent[-1][1])
         self.assertIn('tg://user?id=2', self.fake.sent[-1][1])
+        # Even after a reply and another message the same day, the 24h cooldown blocks repeat nudges.
+        tickets.note_out(self.conn, 1, NOW + 20 * 60)
+        tickets.note_in(self.conn, 1, NOW + 30 * 60)
+        self.shop.now = lambda: NOW + 60 * 60
+        self.run_(self.shop.nudge_waiting())
+        self.assertEqual(len(self.fake.sent), before + 1)
 
     def test_old_closed_topics_are_deleted_once(self):
         self.buyer_writes()

@@ -24,7 +24,8 @@ log = logging.getLogger('shop')
 ICON = {'bot': '🤖', 'new': '🔴', 'answered': '🟡', 'closed': '✅'}
 WARN_EVERY = 60
 NO_TOPICS_AFTER = 3  # attempts to make a topic before the message goes to the group itself
-QUIET_UNDELIVERED_PREFIXES = ('nudge-pay:', 'renew:', 'pxrem:', 'closed:', 'bonus:')
+QUIET_UNDELIVERED_PREFIXES = ('nudge-pay:', 'renew:', 'pxr:', 'pxrem:', 'closed:', 'bonus:')
+NUDGE_COOLDOWN = 86400
 
 
 def topic_link(chat_id, topic_id):
@@ -470,13 +471,13 @@ class SupportDesk(AssistantDesk):
             draft = await self.db(assistant.take_draft, ticket['id'], rev)
             if not draft:
                 return await call.answer('Черновик уже отправлен или устарел.', show_alert=True)
-            async with self.assistant_lock:
-                await self.db(assistant.set_mode, ticket['id'], 'human', now)
             await self.db(assistant.add_message, ticket['id'], 'human', 'draft:%d:%d' % (ticket['id'], rev), draft['reply'], now)
+            async with self.assistant_lock:
+                await self.db(assistant.set_mode, ticket['id'], 'auto', now)
             delivery = await self.send_out('draft:%d:%d' % (ticket['id'], rev), 'text',
                                            {'chat': ticket['user_id'], 'text': draft['reply'], 'plain': True})
             await self.db(tickets.note_out, ticket['id'], now)
-            badge = '✅ Отправлено клиенту' if delivery == 'done' else ('⏳ В очереди отправки' if delivery == 'queued' else '⚠️ Не доставлено')
+            badge = '✅ Отправлено (бот ведёт дальше)' if delivery == 'done' else ('⏳ В очереди отправки' if delivery == 'queued' else '⚠️ Не доставлено')
             try:
                 await call.message.edit_reply_markup(reply_markup=kb([(badge, 'tk:noop:%d' % ticket['id'])]))
             except Exception:
@@ -520,18 +521,25 @@ class SupportDesk(AssistantDesk):
         await message.answer(texts.ticket_list(items))
 
     async def nudge_waiting(self):
-        """A buyer who waited too long gets the team's attention once: the person in charge, or everybody if nobody is."""
-        for ticket in await self.db(tickets.waiting, self.now(), self.cfg['nudge_minutes']):
+        """A buyer who waited too long gets the team's attention at most once per 24h per ticket."""
+        now = self.now()
+        for ticket in await self.db(tickets.waiting, now, self.cfg['nudge_minutes']):
             if store.isp_paused(self.conn, ticket['user_id']) or ticket['assistant_mode'] in ('bug', 'consult'):
                 continue  # the owner already received the evidence; repeated messages must not create repeated pings
             if self.assistant_enabled() and ticket['assistant_mode'] == 'auto':
                 continue  # owner notifications are reserved for a bug with quoted diagnostic evidence
+            nudge_key = 'nudge-sent:%d' % ticket['id']
+            last_nudge = int(tickets.kv_get(self.conn, nudge_key) or 0)
+            if last_nudge and now - last_nudge < NUDGE_COOLDOWN:
+                await self.db(tickets.mark_nudged, ticket['id'])
+                continue
             mentions = self.team_mentions(ticket)
             if ticket['assistant_mode'] == 'bug':
                 owner = self.cfg.get('bug_admin')
                 mentions = mention(owner, tickets.staff_name(self.conn, owner)) if owner else ''
             await self.note_in_topic(ticket, texts.nudge(self.cfg['nudge_minutes'], mentions))
             await self.db(tickets.mark_nudged, ticket['id'])
+            await self.db(tickets.kv_set, nudge_key, now)
 
     async def clean_topics(self):
         """Topics of long closed tickets are deleted so the group does not fill up (sooner when there are too many);

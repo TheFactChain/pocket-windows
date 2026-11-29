@@ -156,7 +156,8 @@ _HANDOFF_REQUEST = re.compile(
     r'бля(?:ть|дь)|сука|пизд\w*|пидор\w*|долбо[её]б\w*|мудак\w*|у[её]б\w*|'
     r'(?:на|по|ни)?ху[йяеи]\w*|ебан\w*)\b', re.I)
 
-MAX_BOT_TURNS_WITHOUT_HUMAN = 3
+MAX_BOT_TURNS_WITHOUT_HUMAN = 6
+BOT_TURN_WINDOW_SEC = 6 * 3600
 ZIP_MAX_BYTES = 5 * 1024 * 1024
 ZIP_MAX_FILES = 60
 ZIP_MAX_UNCOMPRESSED = 1024 * 1024
@@ -255,11 +256,15 @@ def drop_draft(conn, ticket_id, revision):
 
 
 def consecutive_bot_turns(conn, ticket_id):
-    rows = conn.execute('SELECT role FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 12', (ticket_id,)).fetchall()
-    turns = 0
+    rows = conn.execute('SELECT role, created_at FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 20', (ticket_id,)).fetchall()
+    turns, prev_ts = 0, None
     for r in rows:
         if r['role'] == 'human':
             break
+        ts = r['created_at'] or 0
+        if prev_ts is not None and prev_ts - ts > BOT_TURN_WINDOW_SEC:
+            break
+        prev_ts = ts
         if r['role'] == 'assistant':
             turns += 1
     return turns
@@ -803,7 +808,8 @@ def validate_answer(answer, scoped_context):
     text = re.sub(r'\[([^\]]+)\]\((https?://[^\s)]+)\)', r'\1 (\2)', text)
     text = re.sub(r'\*\*([^*\n]+)\*\*|`([^`\n]+)`', lambda span: span[1] or span[2], text)
     text = text.replace('\u2014', '-').replace('\u2013', '-')
-    text = '\n'.join(' '.join(line.split()) for line in text.splitlines() if line.strip())
+    cleaned = [' '.join(line.split()) for line in text.splitlines()]
+    text = re.sub(r'\n{3,}', '\n\n', '\n'.join(cleaned)).strip()
     if not text or len(text) > 2000:  # the prompt asks for 1500; Telegram allows 4096
         raise ValueError('empty or too long assistant answer')
     if scope != 'support':

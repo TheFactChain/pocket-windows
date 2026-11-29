@@ -45,7 +45,7 @@ def set_card(conn, ticket_id, message_id):
 
 
 def note_in(conn, ticket_id, now):
-    run(conn, 'UPDATE tickets SET last_in=MAX(?, last_out+1), nudged=0 WHERE id=?', (now, ticket_id))  # strictly after the last answer
+    run(conn, 'UPDATE tickets SET nudged=CASE WHEN last_in>last_out THEN nudged ELSE 0 END, last_in=MAX(?, last_out+1) WHERE id=?', (now, ticket_id))  # strictly after the last answer; follow-ups during the same wait do not re-arm nudges
 
 
 def note_out(conn, ticket_id, now):

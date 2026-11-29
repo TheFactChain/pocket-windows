@@ -784,13 +784,16 @@ class Shop(CatalogDesk, SupportDesk, ProxyDesk, NewsDesk, IspDesk):
                     for row in await asyncio.to_thread(store.due_renewals, self.conn, now):
                         await self.remind(row)
                     for order in await asyncio.to_thread(store.overdue, self.conn, now, self.cfg['overdue_minutes']):
-                        if (order['id'] not in self.reminded and not store.isp_paused(self.conn, order['user_id'])
+                        rem_key = 'overdue-reminded:' + order['id']
+                        if (order['id'] not in self.reminded and not tickets.kv_get(self.conn, rem_key)
+                                and not store.isp_paused(self.conn, order['user_id'])
                                 and not store.isp_manages_order(self.conn, order)):
                             ticket = tickets.current(self.conn, order['user_id'])
                             await self.to_buyer(order['user_id'], 'Не выдан дольше %d минут: заказ %s.\n%s' % (
                                 self.cfg['overdue_minutes'], order['id'], self.team_mentions(ticket)), self.card_buttons(order),
                                 subject='Заказ ' + order['id'], reply_to=order['card_msg'])
                             self.reminded.add(order['id'])
+                            await self.db(tickets.kv_set, rem_key, now)
                     for order in await asyncio.to_thread(store.abandoned_pending, self.conn, now):
                         if store.isp_paused(self.conn, order['user_id']):
                             continue

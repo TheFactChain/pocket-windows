@@ -99,6 +99,26 @@ class SupportRedesignTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             support_tools.execute_tool('shell', {}, {}, ROOT / 'support' / 'kb', state)
 
+    def test_stale_bot_turns_reset_and_paragraphs_and_quiet_pxr_preserved(self):
+        import ast
+        ticket, _ = tickets.for_message(self.conn, 10, 'Старый вопрос', NOW)
+        tid = ticket['id']
+        for i in range(5):
+            assistant.add_message(self.conn, tid, 'user', f'u:old:{i}', 'Вопрос', NOW + i * 60)
+            assistant.add_message(self.conn, tid, 'assistant', f'a:old:{i}', 'Ответ', NOW + i * 60 + 10)
+        self.assertEqual(assistant.consecutive_bot_turns(self.conn, tid), 5)
+        # New question after >6h gap resets active session turn counter.
+        assistant.add_message(self.conn, tid, 'user', 'u:new:1', 'Где общая папка?', NOW + 2 * 86400)
+        self.assertEqual(assistant.consecutive_bot_turns(self.conn, tid), 0)
+        self.assertEqual(assistant.MAX_BOT_TURNS_WITHOUT_HUMAN, 6)
+        ans = assistant.validate_answer({'scope': 'support', 'bug': None, 'reply': 'Абзац 1.\n\n\nАбзац 2.'}, {'reports': []})
+        self.assertEqual(ans['reply'], 'Абзац 1.\n\nАбзац 2.')
+        src = (ROOT / 'shop-bot' / 'shop' / 'support.py').read_text(encoding='utf-8')
+        tree = ast.parse(src)
+        prefixes = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == 'QUIET_UNDELIVERED_PREFIXES' for t in n.targets))
+        self.assertTrue('pxr:6:1795910399:0'.startswith(prefixes))
+
 
 if __name__ == '__main__':
     unittest.main()
