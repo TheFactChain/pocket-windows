@@ -694,6 +694,31 @@ class AgentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 15))
         self.assertEqual(len([m for m in self.bot.sent if m[0] == 7]), 1)
 
+    async def test_bot_never_stops_on_turn_count_and_escalate_asks_owner_advice_only(self):
+        ticket = self.linked()
+        tid = ticket['id']
+        for i in range(8):
+            assistant.add_message(self.conn, tid, 'user', f'u:turn:{i}', f'Вопрос {i}', NOW + 5 + i * 2)
+            assistant.add_message(self.conn, tid, 'assistant', f'a:turn:{i}', f'Ответ {i}', NOW + 6 + i * 2)
+        assistant.add_message(self.conn, tid, 'user', 'u:turn:last', 'Где включить общую папку?', NOW + 30)
+        async def normal_answer(context):
+            return {'scope': 'support', 'reply': 'В настройках Pocket Windows.\n\nВключите Доступ к файлам ПК.'}
+        self.shop.call_assistant = normal_answer
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 40))
+        self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'auto')
+        self.assertTrue(any(m[0] == 7 and 'В настройках Pocket Windows.\n\nВключите' in m[1] for m in self.bot.sent))
+        self.assertFalse(any('Черновик по обращению' in m[1] for m in self.bot.sent))
+
+        # Escalation asks owner for advice in DM without posting a draft card or locking to human.
+        assistant.add_message(self.conn, tid, 'user', 'u:hard', 'Прокси не работает, нужен возврат', NOW + 50)
+        async def hard_answer(context):
+            return {'scope': 'support', 'reply': 'Проверил условия оферты.', 'escalate': True, 'escalate_reason': 'Спор по прокси'}
+        self.shop.call_assistant = hard_answer
+        await self.shop.answer_with_assistant(assistant.claim_job(self.conn, NOW + 60))
+        self.assertEqual(tickets.by_id(self.conn, tid)['assistant_mode'], 'consult')
+        self.assertFalse(any('Черновик по обращению' in m[1] for m in self.bot.sent))
+        self.assertTrue(any(m[0] == 1 for m in self.bot.sent))
+
     async def test_queued_quota_notice_recovers_after_new_message(self):
         ticket = self.linked()
         for unused in range(20):

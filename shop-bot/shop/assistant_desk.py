@@ -300,19 +300,16 @@ class AssistantDesk:
             repeated = assistant.suppress_repeated_consultation(scoped, answer)
             reason = None if repeated else assistant.consultation_reason(scoped, answer)
             mode = self.cfg.get('support_mode', 'hybrid')
-            bot_turns = scoped.get('bot_turns', 0)
-            use_draft = (mode == 'draft' or bool(answer.get('escalate'))
-                         or (bot_turns >= assistant.MAX_BOT_TURNS_WITHOUT_HUMAN and not (reason or answer['bug'] or answer['attention'])))
-            if use_draft:
-                why = (answer.get('escalate_reason') or reason
-                       or ('Режим черновиков (SHOP_SUPPORT_MODE=draft)' if mode == 'draft'
-                           else 'Достигнут лимит %d шагов бота без решения' % assistant.MAX_BOT_TURNS_WITHOUT_HUMAN))
+            if mode == 'draft':
+                why = answer.get('escalate_reason') or reason or 'Режим черновиков (SHOP_SUPPORT_MODE=draft)'
                 facts = self._draft_facts(scoped, check or raw.get('proxy_check'))
-                posted = await self.post_draft_card(tid, revision, answer['reply'], why, facts)
-                if posted and mode != 'draft':
-                    await self.send_out('staff:%d:%d' % (tid, revision), 'text',
-                                        {'chat': ticket['user_id'], 'text': 'Передал обращение специалисту, ответим в этом чате.'})
+                await self.post_draft_card(tid, revision, answer['reply'], why, facts)
                 return await self.db(assistant.finish_job, tid, revision)
+            if answer.get('escalate') and not repeated and not reason:
+                through = max((item.get('through_message_id', 0) for item in scoped.get('owner_advice', [])), default=0)
+                latest_user = next((item.get('id', 0) for item in reversed(scoped.get('messages', [])) if item['role'] == 'user'), 0)
+                if not through or latest_user > through:
+                    reason = answer.get('escalate_reason') or 'Требуется совет владельца.'
             if reason or answer['bug'] or answer['attention']:
                 evidence = answer['bug'] or answer['attention'] or {}
                 kind = 'bug' if answer['bug'] else evidence.get('kind', 'consultation')

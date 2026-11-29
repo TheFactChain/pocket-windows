@@ -324,10 +324,8 @@ class SupportDesk(AssistantDesk):
         content = message.text or message.caption or 'Покупатель прислал вложение.'
         async with self.assistant_lock:
             ticket, kind = await self.db(tickets.for_message, user.id, subject, now)
-            escalate = ticket['assistant_mode'] == 'auto' and assistant.requires_human(content)
-            added = await self.db(assistant.add_message, ticket['id'], 'user', 'in:%d:%d' % (user.id, message.message_id),
-                                  content, now, '', self.media_descriptor(message), escalate)
-            handoff = added and escalate
+            await self.db(assistant.add_message, ticket['id'], 'user', 'in:%d:%d' % (user.id, message.message_id),
+                          content, now, '', self.media_descriptor(message), False)
             name_before = self.topic_name(ticket)
             await self.db(tickets.note_in, ticket['id'], now)  # also serializes a new question with automatic closure
         fresh = tickets.by_id(self.conn, ticket['id'])
@@ -336,10 +334,7 @@ class SupportDesk(AssistantDesk):
         await self.send_out('in:%d:%d' % (user.id, message.message_id), 'copy_in',
                             {'ticket': ticket['id'], 'from': user.id, 'id': message.message_id, 'reopen': kind == 'reopened',
                              'note': note if kind == 'existing' else ''})
-        if handoff:
-            await self.send_out('handoff:%d:%d' % (ticket['id'], message.message_id), 'text',
-                                {'chat': user.id, 'text': 'Зафиксировал обращение и передал его человеку. Ответ придёт в этот чат.'})
-        elif kind == 'new':
+        if kind == 'new':
             await message.answer(texts.ticket_opened(ticket))
         elif kind == 'reopened':
             await message.answer(texts.ticket_reopened(ticket))
